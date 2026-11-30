@@ -81,23 +81,38 @@ jobs:
           import RNFS from 'react-native-fs';
 
           export const pathFor = (file: string) => `${RNFS.DocumentDirectoryPath}/${file}`;
+          const mb = (n: number) => Math.round(n / 1048576);
 
-          export async function ensureModel(url: string, file: string, onProgress: (p: number) => void) {
+          /** onProgress(oran 0-1 veya 0 bilinmiyorsa, indirilen MB) */
+          export async function ensureModel(url: string, file: string, onProgress: (p: number, mbDone: number) => void) {
             const dest = pathFor(file);
             if (await RNFS.exists(dest)) {
               const st = await RNFS.stat(dest);
-              if (Number(st.size) > 10_000_000) { onProgress(1); return dest; }
+              if (Number(st.size) > 10_000_000) { onProgress(1, mb(Number(st.size))); return dest; }
             }
             const tmp = dest + '.part';
+            await RNFS.unlink(tmp).catch(() => {});
+            onProgress(0, 0);
+            let total = 0;
             const job = RNFS.downloadFile({
-              fromUrl: url, toFile: tmp, progressDivider: 1, background: true,
-              progress: r => onProgress(r.contentLength ? r.bytesWritten / r.contentLength : 0),
+              fromUrl: url, toFile: tmp, progressInterval: 500, progressDivider: 0,
+              begin: r => { total = r.contentLength || 0; },
+              progress: r => {
+                if (r.contentLength > 0) total = r.contentLength;
+                onProgress(total ? r.bytesWritten / total : 0, mb(r.bytesWritten));
+              },
             });
-            const res = await job.promise;
-            if (res.statusCode !== 200) {
+            // Yedek sayaç: callback gelmese bile dosya boyutundan ilerlemeyi gösterir
+            const timer = setInterval(async () => {
+              try { const st = await RNFS.stat(tmp); onProgress(total ? Number(st.size) / total : 0, mb(Number(st.size))); } catch {}
+            }, 1000);
+            try {
+              const res = await job.promise;
+              if (res.statusCode !== 200) throw new Error(`Indirme hatasi: HTTP ${res.statusCode}`);
+            } catch (e) {
               await RNFS.unlink(tmp).catch(() => {});
-              throw new Error(`İndirme hatası: HTTP ${res.statusCode}`);
-            }
+              throw e;
+            } finally { clearInterval(timer); }
             await RNFS.moveFile(tmp, dest);
             return dest;
           }
@@ -404,8 +419,8 @@ jobs:
                   setRows(hist.map(m => ({ id: nid(), role: m.role, text: m.content })));
                   const sel = await selectModels();
                   setStatus(`${sel.ramGb.toFixed(1)} GB RAM → ${sel.llm.name} + ${sel.stt.name}`);
-                  const llmPath = await ensureModel(sel.llm.url, sel.llm.file, p => setStatus(`${sel.llm.name} indiriliyor %${Math.round(p * 100)}`));
-                  const sttPath = await ensureModel(sel.stt.url, sel.stt.file, p => setStatus(`${sel.stt.name} indiriliyor %${Math.round(p * 100)}`));
+                  const llmPath = await ensureModel(sel.llm.url, sel.llm.file, (p, m) => setStatus(`${sel.llm.name} indiriliyor: ${m} MB${p > 0 ? ` (%${Math.round(p * 100)})` : ''}`));
+                  const sttPath = await ensureModel(sel.stt.url, sel.stt.file, (p, m) => setStatus(`${sel.stt.name} indiriliyor: ${m} MB${p > 0 ? ` (%${Math.round(p * 100)})` : ''}`));
                   setStatus('Modeller belleğe yükleniyor…');
                   await loadLLM(llmPath, sel.llm.ctx);
                   await loadSTT(sttPath);
