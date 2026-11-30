@@ -1,0 +1,568 @@
+name: Build Jarvis IPA
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Create React Native project
+        run: npx @react-native-community/cli@latest init Jarvis --skip-install --skip-git-init
+
+      - name: Install dependencies
+        working-directory: Jarvis
+        run: |
+          npm install
+          npm install llama.rn whisper.rn react-native-fs react-native-tts @notifee/react-native \
+            @op-engineering/op-sqlite react-native-device-info
+
+      - name: Write Jarvis sources
+        working-directory: Jarvis
+        run: |
+          set -e
+          mkdir -p "$(dirname 'App.tsx')"
+          cat > 'App.tsx' <<'JARVIS_EOF'
+          import React from 'react';
+          import { StatusBar } from 'react-native';
+          import MainScreen from './src/ui/MainScreen';
+
+          export default function App() {
+            return (<><StatusBar barStyle="light-content" /><MainScreen /></>);
+          }
+          JARVIS_EOF
+          mkdir -p "$(dirname 'src/ai/agent.ts')"
+          cat > 'src/ai/agent.ts' <<'JARVIS_EOF'
+          import { SYSTEM_PROMPT } from '../config';
+          import { chat, Msg } from './llm';
+          import { tryCommand } from '../tools';
+          import {
+            addMessage, recentMessages, messageCount, oldestMessages, deleteMessagesUpTo, addSummary, allSummaries,
+          } from '../memory/db';
+
+          const KEEP = 12;
+
+          async function maybeSummarize() {
+            if ((await messageCount()) < 40) return;
+            const old = await oldestMessages(28);
+            const transcript = old.map((m: any) => `${m.role === 'user' ? 'Kullanıcı' : 'JARVIS'}: ${m.content}`).join('\n');
+            const summary = await chat(
+              [
+                { role: 'system', content: 'Aşağıdaki konuşmayı Türkçe, 4 cümlede özetle. Kullanıcı hakkında kalıcı bilgileri (isim, tercihler) koru.' },
+                { role: 'user', content: transcript },
+              ],
+              undefined, 200,
+            );
+            await addSummary(summary);
+            await deleteMessagesUpTo(old[old.length - 1].id);
+          }
+
+          export async function respond(userText: string, onToken: (t: string) => void): Promise<string> {
+            await addMessage('user', userText);
+            const cmd = await tryCommand(userText);
+            if (cmd) { await addMessage('assistant', cmd); return cmd; }
+
+            const sums = await allSummaries();
+            const sys = SYSTEM_PROMPT + (sums.length ? '\nGeçmiş konuşma özeti: ' + sums.slice(-3).join(' ') : '');
+            const hist = await recentMessages(KEEP);
+            const messages: Msg[] = [{ role: 'system', content: sys }, ...hist];
+            const reply = await chat(messages, onToken);
+            await addMessage('assistant', reply);
+            maybeSummarize().catch(() => {});
+            return reply;
+          }
+          JARVIS_EOF
+          mkdir -p "$(dirname 'src/ai/download.ts')"
+          cat > 'src/ai/download.ts' <<'JARVIS_EOF'
+          import RNFS from 'react-native-fs';
+
+          export const pathFor = (file: string) => `${RNFS.DocumentDirectoryPath}/${file}`;
+
+          export async function ensureModel(url: string, file: string, onProgress: (p: number) => void) {
+            const dest = pathFor(file);
+            if (await RNFS.exists(dest)) {
+              const st = await RNFS.stat(dest);
+              if (Number(st.size) > 10_000_000) { onProgress(1); return dest; }
+            }
+            const tmp = dest + '.part';
+            const job = RNFS.downloadFile({
+              fromUrl: url, toFile: tmp, progressDivider: 1, background: true,
+              progress: r => onProgress(r.contentLength ? r.bytesWritten / r.contentLength : 0),
+            });
+            const res = await job.promise;
+            if (res.statusCode !== 200) {
+              await RNFS.unlink(tmp).catch(() => {});
+              throw new Error(`İndirme hatası: HTTP ${res.statusCode}`);
+            }
+            await RNFS.moveFile(tmp, dest);
+            return dest;
+          }
+          JARVIS_EOF
+          mkdir -p "$(dirname 'src/ai/llm.ts')"
+          cat > 'src/ai/llm.ts' <<'JARVIS_EOF'
+          import { initLlama, LlamaContext } from 'llama.rn';
+
+          let ctx: LlamaContext | null = null;
+          export type Msg = { role: 'system' | 'user' | 'assistant'; content: string };
+
+          export async function loadLLM(modelPath: string, nCtx: number) {
+            ctx = await initLlama({ model: modelPath, n_ctx: nCtx, n_gpu_layers: 99, use_mlock: false });
+          }
+
+          export async function chat(messages: Msg[], onToken?: (t: string) => void, maxTokens = 320) {
+            if (!ctx) throw new Error('Model yüklenmedi');
+            const r = await ctx.completion(
+              { messages, n_predict: maxTokens, temperature: 0.6, top_p: 0.9, stop: ['<|im_end|>', '</s>'] },
+              d => onToken?.(d.token),
+            );
+            return r.text.trim();
+          }
+          JARVIS_EOF
+          mkdir -p "$(dirname 'src/ai/modelSelector.ts')"
+          cat > 'src/ai/modelSelector.ts' <<'JARVIS_EOF'
+          import DeviceInfo from 'react-native-device-info';
+          import { LLM_SMALL, LLM_LARGE, STT_BASE, STT_SMALL } from '../config';
+
+          export async function selectModels() {
+            const gb = (await DeviceInfo.getTotalMemory()) / 1024 ** 3;
+            // 8 GB (iPhone 15 Pro/Pro Max): 3B + whisper small. Altı: 1.5B + whisper base.
+            const big = gb >= 7;
+            return { ramGb: gb, llm: big ? LLM_LARGE : LLM_SMALL, stt: big ? STT_SMALL : STT_BASE };
+          }
+          JARVIS_EOF
+          mkdir -p "$(dirname 'src/ai/stt.ts')"
+          cat > 'src/ai/stt.ts' <<'JARVIS_EOF'
+          import { initWhisper, WhisperContext } from 'whisper.rn';
+
+          let wc: WhisperContext | null = null;
+          let stopFn: (() => void) | null = null;
+
+          export async function loadSTT(modelPath: string) {
+            wc = await initWhisper({ filePath: modelPath });
+          }
+
+          /** Dinlemeyi başlatır. Durdurulunca/bitince onFinal(son metin) çağrılır. */
+          export async function startListening(onPartial: (t: string) => void, onFinal: (t: string) => void) {
+            if (!wc) throw new Error('STT yüklenmedi');
+            let last = '';
+            const { stop, subscribe } = await wc.transcribeRealtime({
+              language: 'tr',
+              realtimeAudioSec: 20,
+              realtimeAudioSliceSec: 20,
+            });
+            stopFn = stop;
+            subscribe((evt: any) => {
+              const txt = evt?.data?.result?.trim();
+              if (txt) { last = txt; onPartial(txt); }
+              if (!evt.isCapturing) { stopFn = null; onFinal(last); }
+            });
+          }
+
+          export function stopListening() { stopFn?.(); }
+          JARVIS_EOF
+          mkdir -p "$(dirname 'src/ai/tts.ts')"
+          cat > 'src/ai/tts.ts' <<'JARVIS_EOF'
+          import Tts from 'react-native-tts';
+
+          let ready = false;
+          async function init() {
+            if (ready) return;
+            Tts.setIgnoreSilentSwitch('ignore');
+            await Tts.setDefaultLanguage('tr-TR').catch(() => {});
+            Tts.setDefaultRate(0.5);
+            ready = true;
+          }
+
+          export async function speak(text: string, onDone?: () => void) {
+            await init();
+            Tts.stop();
+            const sub = Tts.addEventListener('tts-finish', () => { sub.remove(); onDone?.(); });
+            Tts.speak(text);
+          }
+          export const stopSpeaking = () => Tts.stop();
+          JARVIS_EOF
+          mkdir -p "$(dirname 'src/config.ts')"
+          cat > 'src/config.ts' <<'JARVIS_EOF'
+          const HF = 'https://huggingface.co';
+          export const LLM_SMALL = {
+            name: 'Qwen2.5 1.5B',
+            url: `${HF}/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf`,
+            file: 'qwen2.5-1.5b-instruct-q4_k_m.gguf',
+            ctx: 2048,
+          };
+          export const LLM_LARGE = {
+            name: 'Qwen2.5 3B',
+            url: `${HF}/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf`,
+            file: 'qwen2.5-3b-instruct-q4_k_m.gguf',
+            ctx: 3072,
+          };
+          export const STT_BASE = {
+            name: 'Whisper base',
+            url: `${HF}/ggerganov/whisper.cpp/resolve/main/ggml-base.bin`,
+            file: 'ggml-base.bin',
+          };
+          export const STT_SMALL = {
+            name: 'Whisper small',
+            url: `${HF}/ggerganov/whisper.cpp/resolve/main/ggml-small.bin`,
+            file: 'ggml-small.bin',
+          };
+          export const SYSTEM_PROMPT =
+            'Sen JARVIS adında, kullanıcının telefonunda çalışan kişisel bir yapay zekâ asistansın. ' +
+            'Her zaman Türkçe, kısa (en fazla 3 cümle), samimi ve net yanıt ver. Bilmediğin şeyi uydurma.';
+          JARVIS_EOF
+          mkdir -p "$(dirname 'src/memory/db.ts')"
+          cat > 'src/memory/db.ts' <<'JARVIS_EOF'
+          import { open } from '@op-engineering/op-sqlite';
+
+          const db = open({ name: 'jarvis.db' });
+          const rowsOf = (r: any): any[] => (Array.isArray(r?.rows) ? r.rows : r?.rows?._array ?? []);
+
+          export async function initDb() {
+            await db.execute('CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT, content TEXT, ts INTEGER)');
+            await db.execute('CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, ts INTEGER)');
+            await db.execute('CREATE TABLE IF NOT EXISTS summaries(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, ts INTEGER)');
+          }
+
+          export const addMessage = (role: string, content: string) =>
+            db.execute('INSERT INTO messages(role,content,ts) VALUES(?,?,?)', [role, content, Date.now()]);
+
+          export async function recentMessages(n: number) {
+            const r = rowsOf(await db.execute('SELECT role,content FROM messages ORDER BY id DESC LIMIT ?', [n]));
+            return r.reverse() as { role: 'user' | 'assistant'; content: string }[];
+          }
+
+          export async function messageCount() {
+            return Number(rowsOf(await db.execute('SELECT COUNT(*) AS c FROM messages'))[0]?.c ?? 0);
+          }
+
+          export async function oldestMessages(n: number) {
+            return rowsOf(await db.execute('SELECT id,role,content FROM messages ORDER BY id ASC LIMIT ?', [n]));
+          }
+          export const deleteMessagesUpTo = (id: number) => db.execute('DELETE FROM messages WHERE id<=?', [id]);
+
+          export const addSummary = (text: string) =>
+            db.execute('INSERT INTO summaries(text,ts) VALUES(?,?)', [text, Date.now()]);
+          export async function allSummaries() {
+            return rowsOf(await db.execute('SELECT text FROM summaries ORDER BY id ASC')).map(r => r.text as string);
+          }
+
+          export const addNote = (text: string) => db.execute('INSERT INTO notes(text,ts) VALUES(?,?)', [text, Date.now()]);
+          export async function listNotes(limit = 10) {
+            return rowsOf(await db.execute('SELECT text FROM notes ORDER BY id DESC LIMIT ?', [limit])).map(r => r.text as string);
+          }
+          JARVIS_EOF
+          mkdir -p "$(dirname 'src/tools/index.ts')"
+          cat > 'src/tools/index.ts' <<'JARVIS_EOF'
+          import { Linking } from 'react-native';
+          import notifee, { TriggerType, TimestampTrigger, AuthorizationStatus } from '@notifee/react-native';
+          import { parseIntent } from './intent';
+          import { addNote, listNotes } from '../memory/db';
+
+          const fmt = (d: Date) => d.toLocaleString('tr-TR', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: 'long' });
+
+          async function schedule(title: string, body: string, when: Date) {
+            const s = await notifee.requestPermission();
+            if (s.authorizationStatus < AuthorizationStatus.AUTHORIZED) return false;
+            const trigger: TimestampTrigger = { type: TriggerType.TIMESTAMP, timestamp: when.getTime() };
+            await notifee.createTriggerNotification(
+              { title, body, ios: { sound: 'default', interruptionLevel: 'timeSensitive' } },
+              trigger,
+            );
+            return true;
+          }
+
+          /** Komutsa yanıt metnini döner, değilse null (sohbete devam edilir). */
+          export async function tryCommand(text: string): Promise<string | null> {
+            const it = parseIntent(text);
+            if (!it) return null;
+            switch (it.type) {
+              case 'alarm':
+                return (await schedule('⏰ Alarm', 'Alarm zamanı geldi', it.when))
+                  ? `Alarm ${fmt(it.when)} için kuruldu. (iOS kısıtı: bildirimle çalar.)`
+                  : 'Bildirim izni vermen gerekiyor. Ayarlar > JARVIS > Bildirimler.';
+              case 'reminder':
+                return (await schedule('🔔 Hatırlatıcı', it.text, it.when))
+                  ? `Tamam, ${fmt(it.when)} zamanında "${it.text}" diye hatırlatacağım.`
+                  : 'Bildirim izni vermen gerekiyor.';
+              case 'note':
+                await addNote(it.text);
+                return `Not alındı: "${it.text}"`;
+              case 'listNotes': {
+                const n = await listNotes();
+                return n.length ? 'Son notların: ' + n.map((x, i) => `${i + 1}) ${x}`).join(' ') : 'Henüz notun yok.';
+              }
+              case 'openApp':
+                try { await Linking.openURL(it.url); return `${it.app} açılıyor.`; }
+                catch { return `${it.app} uygulamasını açamadım.`; }
+            }
+          }
+          JARVIS_EOF
+          mkdir -p "$(dirname 'src/tools/intent.ts')"
+          cat > 'src/tools/intent.ts' <<'JARVIS_EOF'
+          // Türkçe komutları kural tabanlı çözer (küçük modellerden daha güvenilir).
+          export type Intent =
+            | { type: 'alarm'; when: Date; label: string }
+            | { type: 'reminder'; when: Date; text: string }
+            | { type: 'note'; text: string }
+            | { type: 'listNotes' }
+            | { type: 'openApp'; app: string; url: string }
+            | null;
+
+          const APPS: Record<string, string> = {
+            whatsapp: 'whatsapp://', harita: 'maps://', haritalar: 'maps://', mail: 'mailto:', 'e-posta': 'mailto:',
+            mesajlar: 'sms:', telefon: 'tel:', ayarlar: 'app-settings:', youtube: 'youtube://', instagram: 'instagram://',
+            spotify: 'spotify://', safari: 'https://', telegram: 'tg://', twitter: 'twitter://', fotoğraflar: 'photos-redirect://',
+            müzik: 'music://', notlar: 'mobilenotes://', takvim: 'calshow://',
+          };
+
+          const lower = (s: string) => s.toLocaleLowerCase('tr-TR').trim();
+
+          export function parseWhen(t: string, now = new Date()): { when: Date; matched: string } | null {
+            const rel = t.match(/(\d+)\s*(saniye|dakika|dk|saat)\s*(?:sonra|içinde)/);
+            if (rel) {
+              const n = parseInt(rel[1], 10);
+              const unit = rel[2];
+              const ms = unit === 'saniye' ? n * 1000 : unit === 'saat' ? n * 3600_000 : n * 60_000;
+              return { when: new Date(now.getTime() + ms), matched: rel[0] };
+            }
+            const clock = t.match(/(yarın\s+)?saat\s*(\d{1,2})(?:[:.\s](\d{2}))?(?:'?\s*(?:de|da|te|ta))?/);
+            if (clock) {
+              const d = new Date(now);
+              d.setHours(parseInt(clock[2], 10), clock[3] ? parseInt(clock[3], 10) : 0, 0, 0);
+              if (clock[1]) d.setDate(d.getDate() + 1);
+              else if (d <= now) d.setDate(d.getDate() + 1);
+              return { when: d, matched: clock[0] };
+            }
+            return null;
+          }
+
+          export function parseIntent(raw: string): Intent {
+            const t = lower(raw);
+
+            if (/notlar(ım|ımı)?\s*(neler|göster|oku|listele)|notlarımı/.test(t)) return { type: 'listNotes' };
+
+            const note = t.match(/(?:not\s*(?:al|et|yaz)|not defterine yaz)[:,]?\s*(.*)/) || t.match(/(.*)\s+diye\s+not\s*(?:al|et|yaz)/);
+            if (note && note[1]?.trim()) return { type: 'note', text: note[1].trim() };
+
+            if (/alarm/.test(t)) {
+              const w = parseWhen(t);
+              if (w) return { type: 'alarm', when: w.when, label: 'Alarm' };
+            }
+
+            if (/hatırlat/.test(t)) {
+              const w = parseWhen(t);
+              if (w) {
+                const text = t.replace(w.matched, '').replace(/\b(bana|beni|lütfen|hatırlat|hatırlatır mısın)\b/g, '').replace(/\s+/g, ' ').trim();
+                return { type: 'reminder', when: w.when, text: text || 'Hatırlatıcı' };
+              }
+            }
+
+            const open = t.match(/^(.+?)\s*(?:'?\s*(?:u|ı|i|ü|yu|yi|yı|yü))?\s+(?:aç|başlat|çalıştır)\b/);
+            if (open) {
+              const name = open[1].replace(/\b(jarvis|lütfen|bana)\b/g, '').trim();
+              for (const key of Object.keys(APPS)) {
+                if (name.includes(key)) return { type: 'openApp', app: key, url: APPS[key] };
+              }
+            }
+            return null;
+          }
+          JARVIS_EOF
+          mkdir -p "$(dirname 'src/ui/MainScreen.tsx')"
+          cat > 'src/ui/MainScreen.tsx' <<'JARVIS_EOF'
+          import React, { useCallback, useEffect, useRef, useState } from 'react';
+          import { FlatList, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, StyleSheet, Text, TextInput, View } from 'react-native';
+          import Orb, { OrbState } from './Orb';
+          import { selectModels } from '../ai/modelSelector';
+          import { ensureModel } from '../ai/download';
+          import { loadLLM } from '../ai/llm';
+          import { loadSTT, startListening, stopListening } from '../ai/stt';
+          import { speak, stopSpeaking } from '../ai/tts';
+          import { respond } from '../ai/agent';
+          import { initDb, recentMessages } from '../memory/db';
+
+          type Row = { id: string; role: 'user' | 'assistant'; text: string };
+          let uid = 0;
+          const nid = () => String(++uid);
+
+          export default function MainScreen() {
+            const [state, setState] = useState<OrbState>('loading');
+            const [status, setStatus] = useState('Başlatılıyor…');
+            const [rows, setRows] = useState<Row[]>([]);
+            const [input, setInput] = useState('');
+            const [ready, setReady] = useState(false);
+            const listRef = useRef<FlatList<Row>>(null);
+
+            useEffect(() => {
+              (async () => {
+                try {
+                  await initDb();
+                  const hist = await recentMessages(30);
+                  setRows(hist.map(m => ({ id: nid(), role: m.role, text: m.content })));
+                  const sel = await selectModels();
+                  setStatus(`${sel.ramGb.toFixed(1)} GB RAM → ${sel.llm.name} + ${sel.stt.name}`);
+                  const llmPath = await ensureModel(sel.llm.url, sel.llm.file, p => setStatus(`${sel.llm.name} indiriliyor %${Math.round(p * 100)}`));
+                  const sttPath = await ensureModel(sel.stt.url, sel.stt.file, p => setStatus(`${sel.stt.name} indiriliyor %${Math.round(p * 100)}`));
+                  setStatus('Modeller belleğe yükleniyor…');
+                  await loadLLM(llmPath, sel.llm.ctx);
+                  await loadSTT(sttPath);
+                  setReady(true); setState('idle'); setStatus('Hazır. Dinliyorum.');
+                } catch (e: any) { setStatus('Hata: ' + (e?.message ?? e)); }
+              })();
+            }, []);
+
+            const send = useCallback(async (text: string) => {
+              const t = text.trim();
+              if (!t || !ready) return;
+              stopSpeaking();
+              setInput('');
+              const aId = nid();
+              setRows(r => [...r, { id: nid(), role: 'user', text: t }, { id: aId, role: 'assistant', text: '' }]);
+              setState('thinking'); setStatus('Düşünüyorum…');
+              try {
+                const reply = await respond(t, tok => setRows(r => r.map(x => (x.id === aId ? { ...x, text: x.text + tok } : x))));
+                setRows(r => r.map(x => (x.id === aId ? { ...x, text: reply } : x)));
+                setState('speaking'); setStatus('Konuşuyorum…');
+                await speak(reply, () => { setState('idle'); setStatus('Hazır.'); });
+              } catch (e: any) { setState('idle'); setStatus('Hata: ' + (e?.message ?? e)); }
+            }, [ready]);
+
+            const toggleMic = useCallback(async () => {
+              if (state === 'listening') { stopListening(); return; }
+              if (!ready) return;
+              stopSpeaking();
+              setState('listening'); setStatus('Dinliyorum… (bitirmek için tekrar dokun)');
+              try {
+                await startListening(p => setInput(p), final => { setState('idle'); if (final) send(final); else setStatus('Ses algılanmadı.'); });
+              } catch (e: any) { setState('idle'); setStatus('Mikrofon hatası: ' + (e?.message ?? e)); }
+            }, [state, ready, send]);
+
+            return (
+              <SafeAreaView style={s.root}>
+                <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+                  <Text style={s.title}>J.A.R.V.I.S</Text>
+                  <Orb state={state} />
+                  <Text style={s.status}>{status}</Text>
+                  <FlatList
+                    ref={listRef} style={s.list} data={rows} keyExtractor={r => r.id}
+                    onContentSizeChange={() => listRef.current?.scrollToEnd({ animated: true })}
+                    renderItem={({ item }) => (
+                      <View style={[s.bubble, item.role === 'user' ? s.user : s.ai]}>
+                        <Text style={s.txt}>{item.text || '…'}</Text>
+                      </View>
+                    )}
+                  />
+                  <View style={s.bar}>
+                    <TextInput style={s.input} value={input} onChangeText={setInput} placeholder="Yaz veya konuş…" placeholderTextColor="#557"
+                      onSubmitEditing={() => send(input)} returnKeyType="send" editable={ready} />
+                    <Pressable style={[s.mic, state === 'listening' && s.micOn]} onPress={toggleMic}>
+                      <Text style={{ fontSize: 22 }}>{state === 'listening' ? '■' : '🎙'}</Text>
+                    </Pressable>
+                  </View>
+                </KeyboardAvoidingView>
+              </SafeAreaView>
+            );
+          }
+
+          const s = StyleSheet.create({
+            root: { flex: 1, backgroundColor: '#05080f' },
+            title: { color: '#00e5ff', textAlign: 'center', fontSize: 20, letterSpacing: 6, fontWeight: '700', marginTop: 8 },
+            status: { color: '#7fa8b8', textAlign: 'center', fontSize: 12, marginVertical: 6, paddingHorizontal: 16 },
+            list: { flex: 1, paddingHorizontal: 12 },
+            bubble: { maxWidth: '85%', padding: 10, borderRadius: 14, marginVertical: 4 },
+            user: { alignSelf: 'flex-end', backgroundColor: '#0b3a4a' },
+            ai: { alignSelf: 'flex-start', backgroundColor: '#12182a', borderWidth: 1, borderColor: '#1c2b4a' },
+            txt: { color: '#e6f7ff', fontSize: 15 },
+            bar: { flexDirection: 'row', padding: 10, gap: 8, alignItems: 'center' },
+            input: { flex: 1, backgroundColor: '#0d1424', color: '#e6f7ff', borderRadius: 22, paddingHorizontal: 16, height: 44, borderWidth: 1, borderColor: '#1c2b4a' },
+            mic: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#0d1424', borderWidth: 1, borderColor: '#00e5ff', alignItems: 'center', justifyContent: 'center' },
+            micOn: { backgroundColor: '#00ff9d' },
+          });
+          JARVIS_EOF
+          mkdir -p "$(dirname 'src/ui/Orb.tsx')"
+          cat > 'src/ui/Orb.tsx' <<'JARVIS_EOF'
+          import React, { useEffect, useRef } from 'react';
+          import { Animated, Easing, StyleSheet, View } from 'react-native';
+
+          export type OrbState = 'loading' | 'idle' | 'listening' | 'thinking' | 'speaking';
+          const COLORS: Record<OrbState, string> = {
+            loading: '#5b6b7a', idle: '#00e5ff', listening: '#00ff9d', thinking: '#b388ff', speaking: '#ffb300',
+          };
+
+          export default function Orb({ state }: { state: OrbState }) {
+            const pulse = useRef(new Animated.Value(0)).current;
+            const spin = useRef(new Animated.Value(0)).current;
+
+            useEffect(() => {
+              const speed = state === 'idle' || state === 'loading' ? 2200 : state === 'thinking' ? 700 : 900;
+              const p = Animated.loop(Animated.sequence([
+                Animated.timing(pulse, { toValue: 1, duration: speed, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
+                Animated.timing(pulse, { toValue: 0, duration: speed, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
+              ]));
+              const s = Animated.loop(Animated.timing(spin, { toValue: 1, duration: state === 'thinking' ? 1500 : 9000, easing: Easing.linear, useNativeDriver: true }));
+              p.start(); s.start();
+              return () => { p.stop(); s.stop(); };
+            }, [state, pulse, spin]);
+
+            const c = COLORS[state];
+            const scale = pulse.interpolate({ inputRange: [0, 1], outputRange: [0.92, state === 'listening' ? 1.25 : 1.1] });
+            const glow = pulse.interpolate({ inputRange: [0, 1], outputRange: [0.25, 0.7] });
+            const rot = spin.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] });
+            const rotRev = spin.interpolate({ inputRange: [0, 1], outputRange: ['360deg', '0deg'] });
+
+            return (
+              <View style={styles.wrap}>
+                <Animated.View style={[styles.glow, { backgroundColor: c, opacity: glow, transform: [{ scale }] }]} />
+                <Animated.View style={[styles.ring, { borderColor: c, borderStyle: 'dashed', transform: [{ rotate: rot }] }]} />
+                <Animated.View style={[styles.ring2, { borderColor: c, transform: [{ rotate: rotRev }] }]} />
+                <Animated.View style={[styles.core, { backgroundColor: c, transform: [{ scale }] }]} />
+              </View>
+            );
+          }
+
+          const styles = StyleSheet.create({
+            wrap: { width: 220, height: 220, alignItems: 'center', justifyContent: 'center', alignSelf: 'center' },
+            glow: { position: 'absolute', width: 200, height: 200, borderRadius: 100 },
+            ring: { position: 'absolute', width: 210, height: 210, borderRadius: 105, borderWidth: 2 },
+            ring2: { position: 'absolute', width: 175, height: 175, borderRadius: 88, borderWidth: 3, borderTopColor: 'transparent', borderBottomColor: 'transparent' },
+            core: { width: 90, height: 90, borderRadius: 45 },
+          });
+          JARVIS_EOF
+
+      - name: Patch Info.plist
+        working-directory: Jarvis/ios/Jarvis
+        run: |
+          P=/usr/libexec/PlistBuddy
+          $P -c "Add :NSMicrophoneUsageDescription string 'Sesli komutlar icin mikrofon gerekli.'" Info.plist
+          $P -c "Add :LSApplicationQueriesSchemes array" Info.plist
+          i=0
+          for s in whatsapp maps mailto sms tel youtube instagram spotify tg twitter photos-redirect music mobilenotes calshow; do
+            $P -c "Add :LSApplicationQueriesSchemes:$i string $s" Info.plist
+            i=$((i+1))
+          done
+
+      - name: Pod install
+        working-directory: Jarvis/ios
+        run: pod install
+
+      - name: Build (unsigned)
+        working-directory: Jarvis/ios
+        run: |
+          xcodebuild -workspace Jarvis.xcworkspace -scheme Jarvis \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            | tail -n 200
+
+      - name: Package IPA
+        working-directory: Jarvis/ios
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/Jarvis.app Payload/
+          zip -qr Jarvis.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis-ipa
+          path: Jarvis/ios/Jarvis.ipa
