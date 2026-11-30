@@ -431,9 +431,10 @@ jobs:
 
             const send = useCallback(async (text: string) => {
               const t = text.trim();
-              if (!t || !ready) return;
-              stopSpeaking();
+              if (!t) return;
+              if (!ready) { setStatus('Modeller henüz hazır değil, bekle.'); return; }
               setInput('');
+              try { stopSpeaking(); } catch {}
               const aId = nid();
               setRows(r => [...r, { id: nid(), role: 'user', text: t }, { id: aId, role: 'assistant', text: '' }]);
               setState('thinking'); setStatus('Düşünüyorum…');
@@ -441,7 +442,8 @@ jobs:
                 const reply = await respond(t, tok => setRows(r => r.map(x => (x.id === aId ? { ...x, text: x.text + tok } : x))));
                 setRows(r => r.map(x => (x.id === aId ? { ...x, text: reply } : x)));
                 setState('speaking'); setStatus('Konuşuyorum…');
-                await speak(reply, () => { setState('idle'); setStatus('Hazır.'); });
+                try { await speak(reply, () => { setState('idle'); setStatus('Hazır.'); }); }
+                catch (e: any) { setState('idle'); setStatus('Ses hatası: ' + (e?.message ?? e)); }
               } catch (e: any) { setState('idle'); setStatus('Hata: ' + (e?.message ?? e)); }
             }, [ready]);
 
@@ -473,6 +475,7 @@ jobs:
                   <View style={s.bar}>
                     <TextInput style={s.input} value={input} onChangeText={setInput} placeholder="Yaz veya konuş…" placeholderTextColor="#557"
                       onSubmitEditing={() => send(input)} returnKeyType="send" editable={ready} />
+                    <Pressable style={s.send} onPress={() => send(input)}><Text style={{ fontSize: 20, color: '#00e5ff' }}>➤</Text></Pressable>
                     <Pressable style={[s.mic, state === 'listening' && s.micOn]} onPress={toggleMic}>
                       <Text style={{ fontSize: 22 }}>{state === 'listening' ? '■' : '🎙'}</Text>
                     </Pressable>
@@ -495,6 +498,7 @@ jobs:
             input: { flex: 1, backgroundColor: '#0d1424', color: '#e6f7ff', borderRadius: 22, paddingHorizontal: 16, height: 44, borderWidth: 1, borderColor: '#1c2b4a' },
             mic: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#0d1424', borderWidth: 1, borderColor: '#00e5ff', alignItems: 'center', justifyContent: 'center' },
             micOn: { backgroundColor: '#00ff9d' },
+            send: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#0d1424', borderWidth: 1, borderColor: '#1c2b4a', alignItems: 'center', justifyContent: 'center' },
           });
           JARVIS_EOF
           mkdir -p "$(dirname 'src/ui/Orb.tsx')"
