@@ -156,120 +156,76 @@ jobs:
           import { initWhisper, WhisperContext } from 'whisper.rn';
 
           let wc: WhisperContext | null = null;
-          let chunks: Uint8Array[] = [];
-          let bytes = 0;
-          let peak = 0;
-          let recording = false;
-          let inited = false;
+          let tr: any = null;
+          let last = '';
+          let lastEventAt = 0;
           let finalCb: ((t: string) => void) | null = null;
-          let levelCb: ((p: number) => void) | null = null;
 
           export async function loadSTT(modelPath: string) {
             wc = await initWhisper({ filePath: modelPath });
           }
 
-          const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-          const LUT = new Uint8Array(256);
-          for (let i = 0; i < 64; i++) LUT[A.charCodeAt(i)] = i;
-
-          function dec(s: string): Uint8Array {
-            const pad = s.endsWith('==') ? 2 : s.endsWith('=') ? 1 : 0;
-            const out = new Uint8Array(((s.length * 3) >> 2) - pad);
-            let o = 0;
-            for (let i = 0; i < s.length; i += 4) {
-              const v = (LUT[s.charCodeAt(i)] << 18) | (LUT[s.charCodeAt(i + 1)] << 12) | (LUT[s.charCodeAt(i + 2)] << 6) | LUT[s.charCodeAt(i + 3)];
-              if (o < out.length) out[o++] = (v >> 16) & 255;
-              if (o < out.length) out[o++] = (v >> 8) & 255;
-              if (o < out.length) out[o++] = v & 255;
+          // Önce belgelenen yol, olmazsa eski /src yolu. Her require try içinde (Metro için isteğe bağlı).
+          function loadRealtime(): { RT: any; AD: any } {
+            let RT: any, AD: any;
+            let err1 = '', err2 = '';
+            try {
+              RT = require('whisper.rn/realtime-transcription').RealtimeTranscriber;
+              AD = require('whisper.rn/realtime-transcription/adapters').AudioPcmStreamAdapter;
+            } catch (e: any) { err1 = String(e?.message ?? e); RT = undefined; AD = undefined; }
+            if (!RT || !AD) {
+              try {
+                RT = require('whisper.rn/src/realtime-transcription').RealtimeTranscriber;
+                AD = require('whisper.rn/src/realtime-transcription/adapters').AudioPcmStreamAdapter;
+              } catch (e: any) { err2 = String(e?.message ?? e); RT = undefined; AD = undefined; }
             }
-            return out;
+            if (!RT || !AD) throw new Error('Ses modulu yuklenemedi: ' + err1 + ' | ' + err2);
+            return { RT, AD };
           }
 
-          function enc(u: Uint8Array): string {
-            let s = '';
-            for (let i = 0; i < u.length; i += 3) {
-              const v = (u[i] << 16) | ((u[i + 1] || 0) << 8) | (u[i + 2] || 0);
-              s += A[(v >> 18) & 63] + A[(v >> 12) & 63] + (i + 1 < u.length ? A[(v >> 6) & 63] : '=') + (i + 2 < u.length ? A[v & 63] : '=');
-            }
-            return s;
-          }
-
-          function wavHeader(len: number, sr = 16000): Uint8Array {
-            const b = new Uint8Array(44);
-            const dv = new DataView(b.buffer);
-            const w = (o: number, s: string) => { for (let i = 0; i < s.length; i++) b[o + i] = s.charCodeAt(i); };
-            w(0, 'RIFF'); dv.setUint32(4, 36 + len, true); w(8, 'WAVE'); w(12, 'fmt ');
-            dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
-            dv.setUint32(24, sr, true); dv.setUint32(28, sr * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
-            w(36, 'data'); dv.setUint32(40, len, true);
-            return b;
-          }
-
-          function stream(): any {
-            const m = require('@fugood/react-native-audio-pcm-stream');
-            return m.default ?? m;
-          }
-
-          export const micPeak = () => peak;
-
-          /** Kaydı başlatır. onLevel: 0-100 ses seviyesi. stopListening() sonrası onFinal(metin) çağrılır. */
-          export async function startListening(_onPartial: (t: string) => void, onFinal: (t: string) => void, onLevel?: (p: number) => void) {
+          /** Dinlemeyi başlatır. stopListening() çağrılınca onFinal(son metin) çalışır. */
+          export async function startListening(onPartial: (t: string) => void, onFinal: (t: string) => void) {
             if (!wc) throw new Error('STT yüklenmedi');
-            const S = stream();
-            chunks = []; bytes = 0; peak = 0; finalCb = onFinal; levelCb = onLevel ?? null;
-            if (!inited) {
-              S.init({ sampleRate: 16000, channels: 1, bitsPerSample: 16, audioSource: 6, bufferSize: 4096 });
-              S.on('data', (b64: string) => {
-                if (!recording) return;
-                const u = dec(b64);
-                chunks.push(u); bytes += u.length;
-                let pk = 0;
-                for (let i = 0; i + 1 < u.length; i += 2) {
-                  let v = u[i] | (u[i + 1] << 8);
-                  if (v > 32767) v -= 65536;
-                  if (Math.abs(v) > pk) pk = Math.abs(v);
-                }
-                if (pk > peak) peak = pk;
-                levelCb?.(Math.min(100, Math.round((pk / 12000) * 100)));
-              });
-              inited = true;
-            }
-            recording = true;
-            S.start();
+            const { RT, AD } = loadRealtime();
+            last = ''; lastEventAt = 0; finalCb = onFinal;
+            const audioStream = new AD();
+            tr = new RT(
+              { whisperContext: wc, audioStream },
+              { audioSliceSec: 25, audioMinSec: 0.5, maxSlicesInMemory: 2, promptPreviousSlices: false, transcribeOptions: { language: 'tr' } },
+              {
+                onTranscribe: (ev: any) => {
+                  lastEventAt = Date.now();
+                  const t = ev?.data?.result?.trim();
+                  if (t) { last = t; onPartial(t); }
+                },
+                onError: (e: any) => console.warn('STT hata:', e),
+              },
+            );
+            await tr.start();
           }
 
           export async function stopListening() {
-            const cb = finalCb; finalCb = null;
-            if (!recording) { cb?.(''); return; }
-            recording = false;
-            try { stream().stop(); } catch {}
-            try {
-              if (!wc || bytes < 16000 * 2 * 0.4) { cb?.(''); return; }
-              const pcm = new Uint8Array(bytes);
-              let o = 0;
-              for (const c of chunks) { pcm.set(c, o); o += c.length; }
-              chunks = [];
-              const wav = new Uint8Array(44 + bytes);
-              wav.set(wavHeader(bytes), 0); wav.set(pcm, 44);
-              const RNFS: any = require('@dr.pogodin/react-native-fs');
-              const path = `${RNFS.CachesDirectoryPath}/rec.wav`;
-              await RNFS.writeFile(path, enc(wav), 'base64');
-              const { promise } = wc.transcribe(path, { language: 'tr' });
-              const r: any = await promise;
-              cb?.(String(r?.result ?? '').trim());
-            } catch (e) {
-              console.warn('STT hata:', e);
-              cb?.('');
+            const t = tr;
+            if (!t) return;
+            tr = null;
+            const t0 = Date.now();
+            try { await t.stop(); } catch {}
+            // Son dilimin çevrilmesini bekle (en fazla 6 sn)
+            while (Date.now() - t0 < 6000 && !(lastEventAt >= t0 && Date.now() - t0 > 800)) {
+              await new Promise(r => setTimeout(r, 200));
             }
+            try { await t.release(); } catch {}
+            const cb = finalCb; finalCb = null;
+            cb?.(last);
           }
           JARVIS_EOF
           mkdir -p "$(dirname 'src/ai/piper.ts')"
           cat > 'src/ai/piper.ts' <<'JARVIS_EOF'
           import { ensureModel } from './download';
 
-          // Piper Türkçe ses (dfki), sherpa-onnx formatında
-          const URL = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-tr_TR-dfki-medium.tar.bz2';
-          const NAME = 'vits-piper-tr_TR-dfki-medium';
+          // Piper Türkçe erkek ses (fettah), sherpa-onnx formatında
+          const URL = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-tr_TR-fettah-medium.tar.bz2';
+          const NAME = 'vits-piper-tr_TR-fettah-medium';
 
           let tts: any = null;
           let sampleRate = 22050;
@@ -278,7 +234,6 @@ jobs:
 
           export const piperReady = () => !!tts;
           export const piperError = () => lastErr;
-          export const piperRate = () => sampleRate;
           const msg = (e: any) => String(e?.message ?? e);
 
           /** Modeli indirir, açar ve motoru başlatır. Her hatada false döner (uygulama çökmez). */
@@ -286,7 +241,8 @@ jobs:
             if (tts) return true;
             try {
               const RNFS: any = require('@dr.pogodin/react-native-fs');
-              const { createTTS } = require('react-native-sherpa-onnx/tts');
+              // Akışlı motor: generateSpeechStream + yerel PCM oynatıcı (startPcmPlayer/writePcmChunk) burada
+              const { createStreamingTTS } = require('react-native-sherpa-onnx/tts');
               const { listBundledArchives, extractArchive } = require('react-native-sherpa-onnx/extraction');
               const base = RNFS.DocumentDirectoryPath;
               const modelsDir = `${base}/models`;
@@ -296,14 +252,14 @@ jobs:
                 onStatus?.('Piper ses modeli açılıyor…');
                 await RNFS.mkdir(modelsDir);
                 const list = await listBundledArchives(base);
-                const a = list.find((x: any) => x.archivePath === archive) ?? list.find((x: any) => String(x.modelId).includes('dfki'));
+                const a = list.find((x: any) => x.archivePath === archive) ?? list.find((x: any) => String(x.modelId).includes('fettah'));
                 if (!a) throw new Error('arsiv bulunamadi');
                 const r = await extractArchive(a, modelsDir, { force: true, showNotificationsEnabled: false });
                 if (!r?.success) throw new Error(r?.reason ?? 'arsiv acilamadi');
                 try { await RNFS.unlink(archive); } catch {}
               }
               onStatus?.('Piper ses motoru başlatılıyor…');
-              tts = await createTTS({ modelPath: { type: 'file', path: modelDir }, modelType: 'vits', numThreads: 2 });
+              tts = await createStreamingTTS({ modelPath: { type: 'file', path: modelDir }, modelType: 'vits', numThreads: 2 });
               sampleRate = (await tts.getSampleRate()) || 22050;
               lastErr = '';
               return true;
@@ -331,6 +287,9 @@ jobs:
             const sentence = clean(text);
             let total = 0;
             let startAt = 0;
+
+            if (typeof engine.startPcmPlayer !== 'function')
+              throw new Error('motorda oynatici yok, anahtarlar: ' + Object.keys(engine).join(','));
 
             try { await engine.startPcmPlayer(sampleRate, 1); }
             catch (e) { throw new Error('oynatici baslamadi: ' + msg(e)); }
@@ -363,6 +322,10 @@ jobs:
             }
 
             // Yedek yol: tüm sesi önce üret, sonra parça parça çal
+            if (typeof engine.generateSpeech !== 'function') {
+              try { await engine.stopPcmPlayer(); } catch {}
+              throw new Error('akis: ' + streamErr);
+            }
             try {
               const audio = await engine.generateSpeech(sentence, { sid: 0, speed: 1.0 });
               const s: number[] = audio.samples;
@@ -382,7 +345,7 @@ jobs:
           mkdir -p "$(dirname 'src/ai/tts.ts')"
           cat > 'src/ai/tts.ts' <<'JARVIS_EOF'
           import Tts from 'react-native-tts';
-          import { loadPiper, piperReady, piperSpeak, piperStop, piperError, piperRate } from './piper';
+          import { loadPiper, piperReady, piperSpeak, piperStop, piperError } from './piper';
 
           let ready = false;
           async function init() {
@@ -406,25 +369,23 @@ jobs:
           /** Piper sesini arka planda hazırlar. Başarısızsa iOS sesi yedek olarak kalır. */
           export async function initVoice(onStatus: (s: string) => void) {
             const ok = await loadPiper(onStatus);
-            onStatus(ok
-              ? `Hazır. Piper (dfki) yüklendi, ${piperRate()} Hz.`
-              : 'Piper açılamadı, iOS sesi kullanılacak: ' + piperError());
+            onStatus(ok ? 'Hazır. Piper sesi aktif.' : 'Piper açılamadı, iOS sesi kullanılacak: ' + piperError());
           }
 
           export async function speak(text: string, onDone?: () => void, onInfo?: (s: string) => void) {
             let note = '';
             if (piperReady()) {
-              try { onInfo?.('Ses motoru: Piper'); await piperSpeak(text, onDone); return; }
+              try { await piperSpeak(text, onDone); return; }
               catch (e: any) { note = 'Piper ses hatası: ' + String(e?.message ?? e); }
             } else {
               note = 'Piper hazır değil' + (piperError() ? ': ' + piperError() : ' (henüz yükleniyor)');
             }
-            onInfo?.('Ses motoru: iOS (yedek) — ' + note);
             await init();
             try { await Tts.stop(false); } catch {}
             const sub: any = Tts.addEventListener('tts-finish', () => {
               try { sub?.remove?.(); } catch {}
               onDone?.();
+              if (note) onInfo?.(note + ' — iOS sesi kullanıldı');
             });
             Tts.speak(text);
           }
@@ -641,7 +602,7 @@ jobs:
           import { selectModels } from '../ai/modelSelector';
           import { ensureModel } from '../ai/download';
           import { loadLLM } from '../ai/llm';
-          import { loadSTT, startListening, stopListening, micPeak } from '../ai/stt';
+          import { loadSTT, startListening, stopListening } from '../ai/stt';
           import { speak, stopSpeaking, initVoice } from '../ai/tts';
           import { respond } from '../ai/agent';
           import { events } from '../tools';
@@ -693,7 +654,7 @@ jobs:
                 const reply = await respond(t, tok => setRows(r => r.map(x => (x.id === aId ? { ...x, text: x.text + tok } : x))));
                 setRows(r => (r.some(x => x.id === aId) ? r.map(x => (x.id === aId ? { ...x, text: reply } : x)) : [...r, { id: aId, role: 'assistant', text: reply }]));
                 setState('speaking'); setStatus('Konuşuyorum…');
-                try { await speak(reply, () => { setState('idle'); }, s => setStatus(s)); }
+                try { await speak(reply, () => { setState('idle'); setStatus('Hazır.'); }, s => setStatus(s)); }
                 catch (e: any) { setState('idle'); setStatus('Ses hatası: ' + (e?.message ?? e)); }
               } catch (e: any) { setState('idle'); setStatus('Hata: ' + (e?.message ?? e)); }
             }, [ready]);
@@ -713,16 +674,12 @@ jobs:
             };
 
             const toggleMic = useCallback(async () => {
-              if (state === 'listening') { setState('thinking'); setStatus('Çevriliyor…'); await stopListening(); return; }
+              if (state === 'listening') { setState('thinking'); setStatus('Çevriliyor…'); stopListening(); return; }
               if (!ready) return;
               stopSpeaking();
               setState('listening'); setStatus('Dinliyorum… (bitirmek için tekrar dokun)');
               try {
-                await startListening(
-                  () => {},
-                  final => { setState('idle'); if (final) send(final); else setStatus(`Ses algılanmadı (tepe seviye: ${micPeak()}). Mikrofon izni/ayarlarını kontrol et.`); },
-                  lvl => setStatus(`Dinliyorum… ses seviyesi: ${'█'.repeat(Math.round(lvl / 10))}`),
-                );
+                await startListening(p => setInput(p), final => { setState('idle'); if (final) send(final); else setStatus('Ses algılanmadı.'); });
               } catch (e: any) { setState('idle'); setStatus('Mikrofon hatası: ' + (e?.message ?? e)); }
             }, [state, ready, send]);
 
