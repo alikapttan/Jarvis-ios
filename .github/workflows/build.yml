@@ -18,8 +18,9 @@ jobs:
         working-directory: Jarvis
         run: |
           npm install
-          npm install llama.rn whisper.rn @dr.pogodin/react-native-fs react-native-sherpa-onnx react-native-tts @notifee/react-native \\
-            @op-engineering/op-sqlite react-native-device-info @fugood/react-native-audio-pcm-stream react-native-document-picker
+          npm install llama.rn whisper.rn @dr.pogodin/react-native-fs react-native-sherpa-onnx react-native-tts @notifee/react-native \
+            @op-engineering/op-sqlite react-native-device-info @fugood/react-native-audio-pcm-stream \
+            @react-native-documents/picker
 
       - name: Write Jarvis sources
         working-directory: Jarvis
@@ -38,7 +39,7 @@ jobs:
           mkdir -p "$(dirname 'src/ai/agent.ts')"
           cat > 'src/ai/agent.ts' <<'JARVIS_EOF'
           import { SYSTEM_PROMPT } from '../config';
-          import { chat, Msg } from './llm';
+          import { chat, Msg, getCtxSize } from './llm';
           import { tryCommand } from '../tools';
           import {
             addMessage, recentMessages, messageCount, oldestMessages, deleteMessagesUpTo, addSummary, allSummaries,
@@ -46,13 +47,18 @@ jobs:
 
           const KEEP = 12;
 
+          export type Attachment = { name: string; text: string };
+
+          /** How many characters of an attached file fit in the model context. */
+          export const docLimit = () => Math.max(1200, Math.floor((getCtxSize() - 1400) * 2.2));
+
           async function maybeSummarize() {
             if ((await messageCount()) < 40) return;
             const old = await oldestMessages(28);
-            const transcript = old.map((m: any) => `${m.role === 'user' ? 'KullanÄ±cÄ±' : 'JARVIS'}: ${m.content}`).join('\n');
+            const transcript = old.map((m: any) => `${m.role === 'user' ? 'Kullan\u0131c\u0131' : 'JARVIS'}: ${m.content}`).join('\n');
             const summary = await chat(
               [
-                { role: 'system', content: 'AÅaÄÄ±daki konuÅmayÄ± TÃ¼rkÃ§e, 4 cÃ¼mlede Ã¶zetle. KullanÄ±cÄ± hakkÄ±nda kalÄ±cÄ± bilgileri (isim, tercihler) koru.' },
+                { role: 'system', content: 'A\u015Fa\u011F\u0131daki konu\u015Fmay\u0131 T\u00FCrk\u00E7e, 4 c\u00FCmlede \u00F6zetle. Kullan\u0131c\u0131 hakk\u0131nda kal\u0131c\u0131 bilgileri (isim, tercihler) koru.' },
                 { role: 'user', content: transcript },
               ],
               undefined, 200,
@@ -61,16 +67,30 @@ jobs:
             await deleteMessagesUpTo(old[old.length - 1].id);
           }
 
-          export async function respond(userText: string, onToken: (t: string) => void): Promise<string> {
+          export async function respond(
+            userText: string,
+            onToken: (t: string) => void,
+            attachment?: Attachment | null,
+          ): Promise<string> {
             await addMessage('user', userText);
             const cmd = await tryCommand(userText);
             if (cmd) { await addMessage('assistant', cmd); return cmd; }
 
             const sums = await allSummaries();
-            const sys = SYSTEM_PROMPT + (sums.length ? '\nGeÃ§miÅ konuÅma Ã¶zeti: ' + sums.slice(-3).join(' ') : '');
-            const hist = await recentMessages(KEEP);
+            let sys = SYSTEM_PROMPT + (sums.length ? '\nGe\u00E7mi\u015F konu\u015Fma \u00F6zeti: ' + sums.slice(-3).join(' ') : '');
+            if (attachment) {
+              const lim = docLimit();
+              const body = attachment.text.slice(0, lim);
+              sys +=
+                `\n\nKullan\u0131c\u0131 "${attachment.name}" adl\u0131 bir dosya ekledi` +
+                (attachment.text.length > lim ? ' (dosyan\u0131n yaln\u0131zca ilk b\u00F6l\u00FCm\u00FC g\u00F6steriliyor)' : '') +
+                `. Dosya i\u00E7eri\u011Fi:\n"""\n${body}\n"""\n` +
+                'Kullan\u0131c\u0131 dosya hakk\u0131nda soru sorarsa yaln\u0131zca bu i\u00E7eri\u011Fe dayanarak cevap ver; i\u00E7erikte yoksa bilmedi\u011Fini s\u00F6yle.';
+            }
+            // With a file attached the context is tight, so keep less chat history.
+            const hist = await recentMessages(attachment ? 4 : KEEP);
             const messages: Msg[] = [{ role: 'system', content: sys }, ...hist];
-            const reply = await chat(messages, onToken);
+            const reply = await chat(messages, onToken, attachment ? 420 : 320);
             await addMessage('assistant', reply);
             maybeSummarize().catch(() => {});
             return reply;
@@ -78,13 +98,13 @@ jobs:
           JARVIS_EOF
           mkdir -p "$(dirname 'src/ai/download.ts')"
           cat > 'src/ai/download.ts' <<'JARVIS_EOF'
-          // Dosya iÅlemleri iÃ§in @dr.pogodin/react-native-fs (sherpa-onnx ile uyumlu, tek fs kÃ¼tÃ¼phanesi)
+          // File access via @dr.pogodin/react-native-fs (the single fs library, compatible with sherpa-onnx)
           const fs = (): any => require('@dr.pogodin/react-native-fs');
 
           export const pathFor = (file: string) => `${fs().DocumentDirectoryPath}/${file}`;
           const mb = (n: number) => Math.round(n / 1048576);
 
-          /** onProgress(oran 0-1 veya 0 bilinmiyorsa, indirilen MB) */
+          /** onProgress(ratio 0-1 or 0 if unknown, downloaded MB) */
           export async function ensureModel(url: string, file: string, onProgress: (p: number, mbDone: number) => void) {
             const RNFS = fs();
             const dest = pathFor(file);
@@ -104,7 +124,7 @@ jobs:
                 onProgress(total ? r.bytesWritten / total : 0, mb(r.bytesWritten));
               },
             });
-            // Yedek sayaÃ§: callback gelmese bile dosya boyutundan ilerlemeyi gÃ¶sterir
+            // Backup counter: shows progress from file size even if callbacks never arrive
             const timer = setInterval(async () => {
               try { const st = await RNFS.stat(tmp); onProgress(total ? Number(st.size) / total : 0, mb(Number(st.size))); } catch {}
             }, 1000);
@@ -119,22 +139,75 @@ jobs:
             return dest;
           }
           JARVIS_EOF
+          mkdir -p "$(dirname 'src/ai/files.ts')"
+          cat > 'src/ai/files.ts' <<'JARVIS_EOF'
+          import { pick, types, isErrorWithCode, errorCodes } from '@react-native-documents/picker';
+
+          const fs = (): any => require('@dr.pogodin/react-native-fs');
+
+          export type PickedFile = { name: string; text: string };
+
+          const BINARY_EXT = [
+            'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'zip', 'rar', '7z', 'png', 'jpg', 'jpeg', 'heic', 'gif',
+            'mp3', 'm4a', 'wav', 'mp4', 'mov', 'pages', 'numbers', 'key',
+          ];
+
+          export const UNSUPPORTED_MSG =
+            'Bu dosya t\u00FCr\u00FC hen\u00FCz okunam\u0131yor. Metin tabanl\u0131 bir dosya se\u00E7 (txt, md, csv, json, log, kod dosyalar\u0131\u2026).';
+
+          /** Opens the iOS Files picker and returns the text content of a text-based file (null if cancelled). */
+          export async function pickTextFile(): Promise<PickedFile | null> {
+            let res: any;
+            try {
+              const out = await pick({ type: [types.allFiles], mode: 'import' });
+              res = out[0];
+            } catch (e) {
+              if (isErrorWithCode(e) && e.code === errorCodes.OPERATION_CANCELED) return null;
+              throw e;
+            }
+            if (!res) return null;
+
+            const name: string = res.name ?? 'dosya';
+            const ext = (name.split('.').pop() ?? '').toLowerCase();
+            if (BINARY_EXT.includes(ext)) throw new Error(UNSUPPORTED_MSG);
+            if (res.error) throw new Error('Dosya okunamad\u0131: ' + res.error);
+
+            const uri: string = res.uri;
+            const path = decodeURIComponent(uri.replace(/^file:\/\//, ''));
+            let text: string;
+            try {
+              text = await fs().readFile(path, 'utf8');
+            } catch {
+              // Fallback: fetch works with file:// URIs on iOS
+              text = await (await fetch(uri)).text();
+            }
+
+            if (text.indexOf('\u0000') !== -1 || text.startsWith('%PDF')) throw new Error(UNSUPPORTED_MSG);
+            text = text.replace(/\r/g, '').replace(/\n{3,}/g, '\n\n').trim();
+            if (!text) throw new Error('Dosya bo\u015F g\u00F6r\u00FCn\u00FCyor.');
+            return { name, text };
+          }
+          JARVIS_EOF
           mkdir -p "$(dirname 'src/ai/llm.ts')"
           cat > 'src/ai/llm.ts' <<'JARVIS_EOF'
           import { initLlama, LlamaContext } from 'llama.rn';
 
           let ctx: LlamaContext | null = null;
+          let ctxSize = 2048;
           export type Msg = { role: 'system' | 'user' | 'assistant'; content: string };
 
+          export const getCtxSize = () => ctxSize;
+
           export async function loadLLM(modelPath: string, nCtx: number) {
+            ctxSize = nCtx;
             ctx = await initLlama({ model: modelPath, n_ctx: nCtx, n_gpu_layers: 99, use_mlock: false });
           }
 
           export async function chat(messages: Msg[], onToken?: (t: string) => void, maxTokens = 320) {
-            if (!ctx) throw new Error('Model yÃ¼klenmedi');
+            if (!ctx) throw new Error('Model y\u00FCklenmedi');
             const r = await ctx.completion(
               { messages, n_predict: maxTokens, temperature: 0.4, top_p: 0.9, top_k: 40, penalty_repeat: 1.1, stop: ['<|im_end|>', '</s>'] },
-              d => onToken?.(d.token),
+              (d: any) => onToken?.(d.token),
             );
             return r.text.trim();
           }
@@ -146,7 +219,7 @@ jobs:
 
           export async function selectModels() {
             const gb = (await DeviceInfo.getTotalMemory()) / 1024 ** 3;
-            // 8 GB (iPhone 15 Pro/Pro Max): 3B + whisper small. AltÄ±: 1.5B + whisper base.
+            // 8 GB (iPhone 15 Pro / Pro Max): 3B + whisper small. Below that: 1.5B + whisper base.
             const big = gb >= 7;
             return { ramGb: gb, llm: big ? LLM_LARGE : LLM_SMALL, stt: big ? STT_SMALL : STT_BASE };
           }
@@ -154,76 +227,147 @@ jobs:
           mkdir -p "$(dirname 'src/ai/stt.ts')"
           cat > 'src/ai/stt.ts' <<'JARVIS_EOF'
           import { initWhisper, WhisperContext } from 'whisper.rn';
+          // @ts-ignore (the package ships typings for a different module name)
+          import LiveAudioStream from '@fugood/react-native-audio-pcm-stream';
+
+          // Push-to-talk speech recognition.
+          // We record raw 16 kHz mono PCM ourselves and transcribe it ONCE when the user stops.
+          // (The old RealtimeTranscriber import path did not exist in whisper.rn 0.7.x, and
+          //  it never transcribed the tail of the utterance after stop.)
 
           let wc: WhisperContext | null = null;
-          let tr: any = null;
-          let last = '';
-          let lastEventAt = 0;
-          let finalCb: ((t: string) => void) | null = null;
 
           export async function loadSTT(modelPath: string) {
             wc = await initWhisper({ filePath: modelPath });
           }
 
-          // Ãnce belgelenen yol, olmazsa eski /src yolu. Her require try iÃ§inde (Metro iÃ§in isteÄe baÄlÄ±).
-          function loadRealtime(): { RT: any; AD: any } {
-            let RT: any, AD: any;
-            let err1 = '', err2 = '';
-            try {
-              RT = require('whisper.rn/realtime-transcription').RealtimeTranscriber;
-              AD = require('whisper.rn/realtime-transcription/adapters').AudioPcmStreamAdapter;
-            } catch (e: any) { err1 = String(e?.message ?? e); RT = undefined; AD = undefined; }
-            if (!RT || !AD) {
-              try {
-                RT = require('whisper.rn/src/realtime-transcription').RealtimeTranscriber;
-                AD = require('whisper.rn/src/realtime-transcription/adapters').AudioPcmStreamAdapter;
-              } catch (e: any) { err2 = String(e?.message ?? e); RT = undefined; AD = undefined; }
+          // --- tiny base64 decoder (no Buffer / atob dependency) ---
+          const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+          const LUT = new Uint8Array(128);
+          for (let i = 0; i < 64; i++) LUT[B64.charCodeAt(i)] = i;
+
+          function b64ToBytes(s: string): Uint8Array {
+            const c = s.replace(/[^A-Za-z0-9+/]/g, '');
+            const n = Math.floor((c.length * 3) / 4);
+            const out = new Uint8Array(n);
+            let o = 0;
+            for (let i = 0; i < c.length; i += 4) {
+              const a = LUT[c.charCodeAt(i)];
+              const b = LUT[c.charCodeAt(i + 1)];
+              const cc = i + 2 < c.length ? LUT[c.charCodeAt(i + 2)] : 0;
+              const d = i + 3 < c.length ? LUT[c.charCodeAt(i + 3)] : 0;
+              if (o < n) out[o++] = (a << 2) | (b >> 4);
+              if (o < n) out[o++] = ((b & 15) << 4) | (cc >> 2);
+              if (o < n) out[o++] = ((cc & 3) << 6) | d;
             }
-            if (!RT || !AD) throw new Error('Ses modulu yuklenemedi: ' + err1 + ' | ' + err2);
-            return { RT, AD };
+            return out;
           }
 
-          /** Dinlemeyi baÅlatÄ±r. stopListening() Ã§aÄrÄ±lÄ±nca onFinal(son metin) Ã§alÄ±ÅÄ±r. */
-          export async function startListening(onPartial: (t: string) => void, onFinal: (t: string) => void) {
-            if (!wc) throw new Error('STT yÃ¼klenmedi');
-            const { RT, AD } = loadRealtime();
-            last = ''; lastEventAt = 0; finalCb = onFinal;
-            const audioStream = new AD();
-            tr = new RT(
-              { whisperContext: wc, audioStream },
-              { audioSliceSec: 25, audioMinSec: 0.5, maxSlicesInMemory: 2, promptPreviousSlices: false, transcribeOptions: { language: 'tr' } },
-              {
-                onTranscribe: (ev: any) => {
-                  lastEventAt = Date.now();
-                  const t = ev?.data?.result?.trim();
-                  if (t) { last = t; onPartial(t); }
-                },
-                onError: (e: any) => console.warn('STT hata:', e),
-              },
-            );
-            await tr.start();
+          function levels(bytes: Uint8Array): { rms: number; peak: number } {
+            const n = bytes.length >> 1;
+            if (!n) return { rms: 0, peak: 0 };
+            let sum = 0;
+            let peak = 0;
+            for (let i = 0; i < n; i++) {
+              let v = bytes[2 * i] | (bytes[2 * i + 1] << 8);
+              if (v & 0x8000) v -= 0x10000;
+              const a = Math.abs(v);
+              if (a > peak) peak = a;
+              sum += v * v;
+            }
+            return { rms: Math.sqrt(sum / n) / 32768, peak: peak / 32768 };
           }
 
-          export async function stopListening() {
-            const t = tr;
-            if (!t) return;
-            tr = null;
-            const t0 = Date.now();
-            try { await t.stop(); } catch {}
-            // Son dilimin Ã§evrilmesini bekle (en fazla 6 sn)
-            while (Date.now() - t0 < 6000 && !(lastEventAt >= t0 && Date.now() - t0 > 800)) {
-              await new Promise(r => setTimeout(r, 200));
-            }
-            try { await t.release(); } catch {}
-            const cb = finalCb; finalCb = null;
-            cb?.(last);
+          let active = false;
+          let sub: any = null;
+          let chunks: Uint8Array[] = [];
+          let total = 0;
+          let peakAll = 0;
+          let heardSpeech = false;
+          let lastVoiceAt = 0;
+          let startedAt = 0;
+          let noise = 0;
+          let autoFired = false;
+
+          export const isListening = () => active;
+
+          /**
+           * Starts recording. onLevel(0..1) is called ~8x/s with the mic level.
+           * onAutoStop() is called when the user went quiet for ~1.6 s (or after 45 s);
+           * the caller should then call stopAndTranscribe().
+           */
+          export async function startListening(onLevel: (v: number) => void, onAutoStop: () => void) {
+            if (!wc) throw new Error('STT y\u00FCklenmedi');
+            if (active) return;
+            chunks = []; total = 0; peakAll = 0; heardSpeech = false; autoFired = false; noise = 0;
+            startedAt = Date.now(); lastVoiceAt = startedAt;
+
+            LiveAudioStream.init({ sampleRate: 16000, channels: 1, bitsPerSample: 16, audioSource: 6, bufferSize: 4096, wavFile: '' });
+            sub = LiveAudioStream.on('data', (b64: string) => {
+              if (!active) return;
+              const bytes = b64ToBytes(b64);
+              chunks.push(bytes);
+              total += bytes.length;
+              const { rms, peak } = levels(bytes);
+              if (peak > peakAll) peakAll = peak;
+              const now = Date.now();
+              if (now - startedAt < 600) noise = Math.min(0.02, Math.max(noise, rms));
+              if (rms > 0.025 + noise * 1.5) { heardSpeech = true; lastVoiceAt = now; }
+              onLevel(Math.min(1, rms * 8));
+              const silentTooLong = heardSpeech && now - lastVoiceAt > 1600 && now - startedAt > 1200;
+              if (!autoFired && (silentTooLong || now - startedAt > 45000)) {
+                autoFired = true;
+                onAutoStop();
+              }
+            });
+            active = true;
+            LiveAudioStream.start();
+          }
+
+          export type SttResult = { text: string; reason?: 'silent' | 'short' | 'empty' };
+
+          const HALLUCINATIONS = /altyaz|izledi\u011Finiz|izlediginiz|abone ol|amara\.org/i;
+
+          export async function stopAndTranscribe(): Promise<SttResult> {
+            if (!active) return { text: '' };
+            active = false;
+            try { sub?.remove?.(); } catch {}
+            sub = null;
+            try { await LiveAudioStream.stop(); } catch {}
+
+            const secs = total / 2 / 16000;
+            const data = new Uint8Array(total);
+            let o = 0;
+            for (const c of chunks) { data.set(c, o); o += c.length; }
+            chunks = [];
+
+            // All-zero audio means iOS gave us no microphone data (permission denied / not granted yet).
+            if (peakAll < 0.0005) return { text: '', reason: 'silent' };
+            if (secs < 0.4) return { text: '', reason: 'short' };
+            if (!wc) throw new Error('STT y\u00FCklenmedi');
+
+            const { promise } = wc.transcribeData(data.buffer as ArrayBuffer, { language: 'tr', maxThreads: 4 } as any);
+            const r: any = await promise;
+            let text = String(r?.result ?? '').replace(/\[[^\]]*\]|\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+            if (HALLUCINATIONS.test(text) && text.length < 60) text = '';
+            return text ? { text } : { text: '', reason: 'empty' };
+          }
+
+          /** Throws away the current recording without transcribing. */
+          export async function cancelListening() {
+            if (!active) return;
+            active = false;
+            try { sub?.remove?.(); } catch {}
+            sub = null;
+            try { await LiveAudioStream.stop(); } catch {}
+            chunks = [];
           }
           JARVIS_EOF
           mkdir -p "$(dirname 'src/ai/piper.ts')"
           cat > 'src/ai/piper.ts' <<'JARVIS_EOF'
           import { ensureModel } from './download';
 
-          // Piper TÃ¼rkÃ§e erkek ses (fettah), sherpa-onnx formatÄ±nda
+          // Piper Turkish male voice (fettah), sherpa-onnx format
           const URL = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-tr_TR-fettah-medium.tar.bz2';
           const NAME = 'vits-piper-tr_TR-fettah-medium';
 
@@ -236,12 +380,12 @@ jobs:
           export const piperError = () => lastErr;
           const msg = (e: any) => String(e?.message ?? e);
 
-          /** Modeli indirir, aÃ§ar ve motoru baÅlatÄ±r. Her hatada false dÃ¶ner (uygulama Ã§Ã¶kmez). */
+          /** Downloads the model, extracts it and starts the engine. Returns false on any error (the app never crashes). */
           export async function loadPiper(onStatus?: (s: string) => void): Promise<boolean> {
             if (tts) return true;
             try {
               const RNFS: any = require('@dr.pogodin/react-native-fs');
-              // AkÄ±ÅlÄ± motor: generateSpeechStream + yerel PCM oynatÄ±cÄ± (startPcmPlayer/writePcmChunk) burada
+              // Streaming engine: generateSpeechStream + native PCM player (startPcmPlayer/writePcmChunk)
               const { createStreamingTTS } = require('react-native-sherpa-onnx/tts');
               const { listBundledArchives, extractArchive } = require('react-native-sherpa-onnx/extraction');
               const base = RNFS.DocumentDirectoryPath;
@@ -249,7 +393,7 @@ jobs:
               const modelDir = `${modelsDir}/${NAME}`;
               if (!(await RNFS.exists(`${modelDir}/tokens.txt`))) {
                 const archive = await ensureModel(URL, `${NAME}.tar.bz2`, (_p, m) => onStatus?.(`Piper ses modeli indiriliyor: ${m} MB`));
-                onStatus?.('Piper ses modeli aÃ§Ä±lÄ±yorâ¦');
+                onStatus?.('Piper ses modeli a\u00E7\u0131l\u0131yor\u2026');
                 await RNFS.mkdir(modelsDir);
                 const list = await listBundledArchives(base);
                 const a = list.find((x: any) => x.archivePath === archive) ?? list.find((x: any) => String(x.modelId).includes('fettah'));
@@ -258,7 +402,7 @@ jobs:
                 if (!r?.success) throw new Error(r?.reason ?? 'arsiv acilamadi');
                 try { await RNFS.unlink(archive); } catch {}
               }
-              onStatus?.('Piper ses motoru baÅlatÄ±lÄ±yorâ¦');
+              onStatus?.('Piper ses motoru ba\u015Flat\u0131l\u0131yor\u2026');
               tts = await createStreamingTTS({ modelPath: { type: 'file', path: modelDir }, modelType: 'vits', numThreads: 2 });
               sampleRate = (await tts.getSampleRate()) || 22050;
               lastErr = '';
@@ -278,15 +422,20 @@ jobs:
             try { await tts?.stopPcmPlayer(); } catch {}
           }
 
-          /** BaÅarÄ±sÄ±zsa hatayÄ± fÄ±rlatÄ±r (Ã§aÄÄ±ran iOS sesine geÃ§er ve hatayÄ± gÃ¶sterir). */
-          export async function piperSpeak(text: string, onDone?: () => void) {
+          /**
+           * Speaks with Piper. Throws on failure.
+           * onEmpty is called if the engine produced no audio at all (the caller then falls back to the iOS voice).
+           */
+          export async function piperSpeak(text: string, onDone?: () => void, onEmpty?: () => void) {
             const engine = tts;
             if (!engine) throw new Error('Piper hazir degil');
             await piperStop();
             const id = ++runId;
             const sentence = clean(text);
+            if (!sentence) { onDone?.(); return; }
             let total = 0;
             let startAt = 0;
+            let ended = false;
 
             if (typeof engine.startPcmPlayer !== 'function')
               throw new Error('motorda oynatici yok, anahtarlar: ' + Object.keys(engine).join(','));
@@ -294,11 +443,27 @@ jobs:
             try { await engine.startPcmPlayer(sampleRate, 1); }
             catch (e) { throw new Error('oynatici baslamadi: ' + msg(e)); }
 
+            const giveUp = async () => {
+              try { await engine.cancelSpeechStream(); } catch {}
+              try { await engine.stopPcmPlayer(); } catch {}
+              if (onEmpty) onEmpty(); else onDone?.();
+            };
+
+            // If no audio arrives within 12 s something is wrong: let the caller use the iOS voice.
+            const watchdog = setTimeout(() => {
+              if (id !== runId || ended || total > 0) return;
+              ended = true; runId++;
+              giveUp();
+            }, 12000);
+
             const finish = async () => {
-              if (id !== runId) return;
-              // OynatÄ±cÄ±nÄ±n tamponundaki sesin bitmesini bekle, sonra kapat
-              const wait = startAt ? Math.max(0, (total / sampleRate) * 1000 - (Date.now() - startAt)) + 400 : 0;
-              await new Promise(r => setTimeout(r, wait));
+              if (id !== runId || ended) return;
+              ended = true;
+              clearTimeout(watchdog);
+              if (total === 0) { await giveUp(); return; }
+              // Wait for the player buffer to drain, then close it
+              const wait = Math.max(0, (total / sampleRate) * 1000 - (Date.now() - startAt)) + 400;
+              await new Promise<void>(r => setTimeout(() => r(), wait));
               if (id !== runId) return;
               try { await engine.stopPcmPlayer(); } catch {}
               onDone?.();
@@ -309,7 +474,7 @@ jobs:
               await engine.generateSpeechStream(sentence, { sid: 0, speed: 1.0 }, {
                 onChunk: (c: any) => {
                   if (id !== runId || !c?.samples?.length) return;
-                  if (!startAt) startAt = Date.now();
+                  if (!startAt) { startAt = Date.now(); clearTimeout(watchdog); }
                   total += c.samples.length;
                   engine.writePcmChunk(c.samples);
                 },
@@ -321,7 +486,8 @@ jobs:
               streamErr = msg(e);
             }
 
-            // Yedek yol: tÃ¼m sesi Ã¶nce Ã¼ret, sonra parÃ§a parÃ§a Ã§al
+            // Fallback path: generate the whole audio first, then play it in pieces
+            clearTimeout(watchdog);
             if (typeof engine.generateSpeech !== 'function') {
               try { await engine.stopPcmPlayer(); } catch {}
               throw new Error('akis: ' + streamErr);
@@ -344,23 +510,97 @@ jobs:
           JARVIS_EOF
           mkdir -p "$(dirname 'src/ai/tts.ts')"
           cat > 'src/ai/tts.ts' <<'JARVIS_EOF'
+          import Tts from 'react-native-tts';
           import { loadPiper, piperReady, piperSpeak, piperStop, piperError } from './piper';
 
-          /** Jarvis iÃ§in yalnÄ±zca erkek Piper/Fettah sesi kullanÄ±lÄ±r; kadÄ±n iOS sesine dÃ¼ÅÃ¼lmez. */
-          export async function initVoice(onStatus: (s: string) => void) {
-            const ok = await loadPiper(onStatus);
-            onStatus(ok ? 'Jarvis erkek sesi hazÄ±r.' : 'Erkek ses modeli yÃ¼klenemedi: ' + piperError());
+          const msg = (e: any) => String(e?.message ?? e);
+          const clean = (t: string) => t.replace(/[*_#`>~|]/g, ' ').replace(/\s+/g, ' ').trim();
+
+          // Every speak()/stopSpeaking() bumps this counter; callbacks of an older call are ignored.
+          let run = 0;
+
+          // --- iOS system voice (fallback) ---
+          let iosInit: Promise<void> | null = null;
+          async function doInitIos() {
+            // Always play, even when the phone is on silent / ring switch is off
+            try { await Tts.setIgnoreSilentSwitch('ignore'); } catch {}
+            try { await Tts.setDefaultLanguage('tr-TR'); } catch {}
+            // Pick the best installed (Enhanced / Premium) Turkish voice
+            try {
+              const vs: any[] = await Tts.voices();
+              const best = vs
+                .filter(v => String(v.language || '').toLowerCase().startsWith('tr'))
+                .sort((a, b) => (b.quality || 0) - (a.quality || 0))[0];
+              if (best?.id) await Tts.setDefaultVoice(best.id);
+            } catch {}
+            try { await Tts.setDefaultPitch(0.8); } catch {}   // slightly deeper
+            try { await Tts.setDefaultRate(0.5, true); } catch {}
           }
+          const initIos = () => (iosInit ??= doInitIos());
+
+          async function speakIos(text: string, onDone?: () => void) {
+            await initIos();
+            try { await Tts.stop(false); } catch {}
+            let uid: any = null;
+            let done = false;
+            const subs: any[] = [];
+            let timer: any = null;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              subs.forEach(s => { try { s?.remove?.(); } catch {} });
+              onDone?.();
+            };
+            const onEnd = (e: any) => { if (uid == null || e?.utteranceId !== uid) return; finish(); };
+            subs.push(Tts.addEventListener('tts-finish', onEnd), Tts.addEventListener('tts-cancel', onEnd));
+            // Safety net in case the finish event never arrives
+            timer = setTimeout(finish, Math.min(60000, 4000 + text.length * 110));
+            try { uid = await Tts.speak(text); }
+            catch (e) { finish(); throw e; }
+          }
+
+          /** Prepares both voices in the background. Piper is the Jarvis voice; the iOS voice is the safety net. */
+          export async function initVoice(onStatus: (s: string) => void): Promise<boolean> {
+            initIos().catch(() => {});
+            const ok = await loadPiper(onStatus);
+            onStatus(ok ? 'Haz\u0131r. Piper sesi aktif.' : 'Piper a\u00E7\u0131lamad\u0131, iOS sesi kullan\u0131lacak: ' + piperError());
+            return ok;
+          }
+
+          export const voiceEngine = (): 'piper' | 'ios' => (piperReady() ? 'piper' : 'ios');
 
           export async function speak(text: string, onDone?: () => void, onInfo?: (s: string) => void) {
-            if (!piperReady()) {
-              onInfo?.('Jarvis erkek sesi henÃ¼z hazÄ±r deÄil. UygulamayÄ± yeniden aÃ§Ä±p modelin yÃ¼klenmesini bekle.');
-              throw new Error('Jarvis erkek sesi hazÄ±r deÄil: ' + piperError());
+            const t = clean(text);
+            const my = ++run;
+            const done = () => { if (my === run) onDone?.(); };
+            if (!t) { done(); return; }
+
+            let note = '';
+            if (piperReady()) {
+              try {
+                await piperSpeak(t, done, () => {
+                  if (my !== run) return;
+                  onInfo?.('Piper ses \u00FCretmedi, iOS sesi kullan\u0131l\u0131yor');
+                  speakIos(t, done).catch(() => done());
+                });
+                return;
+              } catch (e: any) { note = 'Piper ses hatas\u0131: ' + msg(e); }
+            } else {
+              note = 'Piper haz\u0131r de\u011Fil' + (piperError() ? ': ' + piperError() : ' (hen\u00FCz y\u00FCkleniyor)');
             }
-            await piperSpeak(text, onDone);
+
+            if (my !== run) return;
+            onInfo?.(note + ' - iOS sesi kullan\u0131l\u0131yor');
+            try { await speakIos(t, done); }
+            catch (e: any) { onInfo?.('iOS ses hatas\u0131: ' + msg(e)); done(); }
           }
 
-          export const stopSpeaking = () => { piperStop().catch(() => {}); };
+          export const stopSpeaking = () => {
+            run++;
+            piperStop().catch(() => {});
+            try { Tts.stop(false)?.catch?.(() => {}); } catch {}
+          };
           JARVIS_EOF
           mkdir -p "$(dirname 'src/config.ts')"
           cat > 'src/config.ts' <<'JARVIS_EOF'
@@ -369,13 +609,13 @@ jobs:
             name: 'Qwen2.5 1.5B',
             url: `${HF}/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf`,
             file: 'qwen2.5-1.5b-instruct-q4_k_m.gguf',
-            ctx: 2048,
+            ctx: 3072,
           };
           export const LLM_LARGE = {
             name: 'Qwen2.5 3B',
             url: `${HF}/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf`,
             file: 'qwen2.5-3b-instruct-q4_k_m.gguf',
-            ctx: 3072,
+            ctx: 4096,
           };
           export const STT_BASE = {
             name: 'Whisper base',
@@ -388,8 +628,9 @@ jobs:
             file: 'ggml-small.bin',
           };
           export const SYSTEM_PROMPT =
-            'Sen JARVIS adÄ±nda, kullanÄ±cÄ±nÄ±n telefonunda Ã§alÄ±Åan kiÅisel bir yapay zekÃ¢ asistansÄ±n. ' +
-            'Her zaman yalnÄ±zca TÃ¼rkÃ§e yaz; Ãince, Ä°ngilizce veya baÅka bir dilde karakter kullanma. YanÄ±tlarÄ±n kÄ±sa (en fazla 3 cÃ¼mle), samimi ve net olsun. BilmediÄin Åeyi uydurma.';
+            'Sen JARVIS ad\u0131nda, kullan\u0131c\u0131n\u0131n telefonunda \u00E7al\u0131\u015Fan ki\u015Fisel bir yapay zek\u00E2 asistans\u0131n. ' +
+            'Zarif, kibar ve hafif esprili bir butler gibi konu\u015F; uygun yerlerde kullan\u0131c\u0131ya "efendim" diye hitap et. ' +
+            'Her zaman yaln\u0131zca T\u00FCrk\u00E7e yaz; \u00C7ince, \u0130ngilizce veya ba\u015Fka bir dilde karakter kullanma. Yan\u0131tlar\u0131n k\u0131sa (en fazla 3 c\u00FCmle), samimi ve net olsun. Bilmedi\u011Fin \u015Feyi uydurma.';
           JARVIS_EOF
           mkdir -p "$(dirname 'src/memory/db.ts')"
           cat > 'src/memory/db.ts' <<'JARVIS_EOF'
@@ -459,39 +700,39 @@ jobs:
             return true;
           }
 
-          /** Komutsa yanÄ±t metnini dÃ¶ner, deÄilse null (sohbete devam edilir). */
+          /** Returns the reply text if the input was a command, otherwise null (chat continues). */
           export async function tryCommand(text: string): Promise<string | null> {
             const it = parseIntent(text);
             if (!it) return null;
             switch (it.type) {
               case 'alarm':
-                return (await schedule('â° Alarm', 'Alarm zamanÄ± geldi', it.when))
-                  ? `Alarm ${fmt(it.when)} iÃ§in kuruldu. (iOS kÄ±sÄ±tÄ±: bildirimle Ã§alar.)`
+                return (await schedule('\u23F0 Alarm', 'Alarm zaman\u0131 geldi', it.when))
+                  ? `Alarm ${fmt(it.when)} i\u00E7in kuruldu. (iOS k\u0131s\u0131t\u0131: bildirimle \u00E7alar.)`
                   : 'Bildirim izni vermen gerekiyor. Ayarlar > JARVIS > Bildirimler.';
               case 'reminder':
-                return (await schedule('ð HatÄ±rlatÄ±cÄ±', it.text, it.when))
-                  ? `Tamam, ${fmt(it.when)} zamanÄ±nda "${it.text}" diye hatÄ±rlatacaÄÄ±m.`
+                return (await schedule('\uD83D\uDCCC Hat\u0131rlat\u0131c\u0131', it.text, it.when))
+                  ? `Tamam, ${fmt(it.when)} zaman\u0131nda "${it.text}" diye hat\u0131rlataca\u011F\u0131m.`
                   : 'Bildirim izni vermen gerekiyor.';
               case 'note':
                 await addNote(it.text);
-                return `Not alÄ±ndÄ±: "${it.text}"`;
+                return `Not al\u0131nd\u0131: "${it.text}"`;
               case 'listNotes': {
                 const n = await listNotes();
-                return n.length ? 'Son notlarÄ±n: ' + n.map((x, i) => `${i + 1}) ${x}`).join(' ') : 'HenÃ¼z notun yok.';
+                return n.length ? 'Son notlar\u0131n: ' + n.map((x, i) => `${i + 1}) ${x}`).join(' ') : 'Hen\u00FCz notun yok.';
               }
               case 'clearHistory':
                 await clearHistory();
                 events.onClear?.();
-                return 'KonuÅma geÃ§miÅi silindi.';
+                return 'Konu\u015Fma ge\u00E7mi\u015Fi silindi.';
               case 'openApp':
-                try { await Linking.openURL(it.url); return `${it.app} aÃ§Ä±lÄ±yor.`; }
-                catch { return `${it.app} uygulamasÄ±nÄ± aÃ§amadÄ±m.`; }
+                try { await Linking.openURL(it.url); return `${it.app} a\u00E7\u0131l\u0131yor.`; }
+                catch { return `${it.app} uygulamas\u0131n\u0131 a\u00E7amad\u0131m.`; }
             }
           }
           JARVIS_EOF
           mkdir -p "$(dirname 'src/tools/intent.ts')"
           cat > 'src/tools/intent.ts' <<'JARVIS_EOF'
-          // TÃ¼rkÃ§e komutlarÄ± kural tabanlÄ± Ã§Ã¶zer (kÃ¼Ã§Ã¼k modellerden daha gÃ¼venilir).
+          // Rule-based Turkish command parser (more reliable than small models).
           export type Intent =
             | { type: 'alarm'; when: Date; label: string }
             | { type: 'reminder'; when: Date; text: string }
@@ -504,21 +745,21 @@ jobs:
           const APPS: Record<string, string> = {
             whatsapp: 'whatsapp://', harita: 'maps://', haritalar: 'maps://', mail: 'mailto:', 'e-posta': 'mailto:',
             mesajlar: 'sms:', telefon: 'tel:', ayarlar: 'app-settings:', youtube: 'youtube://', instagram: 'instagram://',
-            spotify: 'spotify://', safari: 'https://', telegram: 'tg://', twitter: 'twitter://', fotoÄraflar: 'photos-redirect://',
-            mÃ¼zik: 'music://', notlar: 'mobilenotes://', takvim: 'calshow://',
+            spotify: 'spotify://', safari: 'https://', telegram: 'tg://', twitter: 'twitter://', 'foto\u011Fraflar': 'photos-redirect://',
+            'm\u00FCzik': 'music://', notlar: 'mobilenotes://', takvim: 'calshow://',
           };
 
           const lower = (s: string) => s.toLocaleLowerCase('tr-TR').trim();
 
           export function parseWhen(t: string, now = new Date()): { when: Date; matched: string } | null {
-            const rel = t.match(/(\d+)\s*(saniye|dakika|dk|saat)\s*(?:sonra|iÃ§inde)/);
+            const rel = t.match(/(\d+)\s*(saniye|dakika|dk|saat)\s*(?:sonra|i\u00E7inde)/);
             if (rel) {
               const n = parseInt(rel[1], 10);
               const unit = rel[2];
               const ms = unit === 'saniye' ? n * 1000 : unit === 'saat' ? n * 3600_000 : n * 60_000;
               return { when: new Date(now.getTime() + ms), matched: rel[0] };
             }
-            const clock = t.match(/(yarÄ±n\s+)?saat\s*(\d{1,2})(?:[:.\s](\d{2}))?(?:'?\s*(?:de|da|te|ta))?/);
+            const clock = t.match(/(yar\u0131n\s+)?saat\s*(\d{1,2})(?:[:.\s](\d{2}))?(?:'?\s*(?:de|da|te|ta))?/);
             if (clock) {
               const d = new Date(now);
               d.setHours(parseInt(clock[2], 10), clock[3] ? parseInt(clock[3], 10) : 0, 0, 0);
@@ -532,9 +773,9 @@ jobs:
           export function parseIntent(raw: string): Intent {
             const t = lower(raw);
 
-            if (/(geÃ§miÅ|sohbet|konuÅma).*(sil|temizle)|(sil|temizle).*(geÃ§miÅ|sohbet|konuÅma)/.test(t)) return { type: 'clearHistory' };
+            if (/(ge\u00E7mi\u015F|sohbet|konu\u015Fma).*(sil|temizle)|(sil|temizle).*(ge\u00E7mi\u015F|sohbet|konu\u015Fma)/.test(t)) return { type: 'clearHistory' };
 
-            if (/notlar(Ä±m|Ä±mÄ±)?\s*(neler|gÃ¶ster|oku|listele)|notlarÄ±mÄ±/.test(t)) return { type: 'listNotes' };
+            if (/notlar(\u0131m|\u0131m\u0131)?\s*(neler|g\u00F6ster|oku|listele)|notlar\u0131m\u0131/.test(t)) return { type: 'listNotes' };
 
             const note = t.match(/(?:not\s*(?:al|et|yaz)|not defterine yaz)[:,]?\s*(.*)/) || t.match(/(.*)\s+diye\s+not\s*(?:al|et|yaz)/);
             if (note && note[1]?.trim()) return { type: 'note', text: note[1].trim() };
@@ -544,17 +785,18 @@ jobs:
               if (w) return { type: 'alarm', when: w.when, label: 'Alarm' };
             }
 
-            if (/hatÄ±rlat/.test(t)) {
+            if (/hat\u0131rlat/.test(t)) {
               const w = parseWhen(t);
               if (w) {
-                const text = t.replace(w.matched, '').replace(/\b(bana|beni|lÃ¼tfen|hatÄ±rlat|hatÄ±rlatÄ±r mÄ±sÄ±n)\b/g, '').replace(/\s+/g, ' ').trim();
-                return { type: 'reminder', when: w.when, text: text || 'HatÄ±rlatÄ±cÄ±' };
+                const text = t.replace(w.matched, '').replace(/\b(bana|beni|l\u00FCtfen|hat\u0131rlat\u0131r m\u0131s\u0131n|hat\u0131rlat)\b/g, '').replace(/\s+/g, ' ').trim();
+                return { type: 'reminder', when: w.when, text: text || 'Hat\u0131rlat\u0131c\u0131' };
               }
             }
 
-            const open = t.match(/^(.+?)\s*(?:'?\s*(?:u|Ä±|i|Ã¼|yu|yi|yÄ±|yÃ¼))?\s+(?:aÃ§|baÅlat|Ã§alÄ±ÅtÄ±r)\b/);
+            // NOTE: \b does not work after Turkish letters (e.g. "a\u00E7"), so a lookahead is used instead.
+            const open = t.match(/^(.+?)\s*(?:'?\s*(?:u|\u0131|i|\u00FC|yu|yi|y\u0131|y\u00FC))?\s+(?:a\u00E7|ba\u015Flat|\u00E7al\u0131\u015Ft\u0131r)(?=$|[\s.,!?])/);
             if (open) {
-              const name = open[1].replace(/\b(jarvis|lÃ¼tfen|bana)\b/g, '').trim();
+              const name = open[1].replace(/\b(jarvis|l\u00FCtfen|bana)\b/g, '').trim();
               for (const key of Object.keys(APPS)) {
                 if (name.includes(key)) return { type: 'openApp', app: key, url: APPS[key] };
               }
@@ -562,34 +804,165 @@ jobs:
             return null;
           }
           JARVIS_EOF
+          mkdir -p "$(dirname 'src/ui/Hud.tsx')"
+          cat > 'src/ui/Hud.tsx' <<'JARVIS_EOF'
+          import React, { useEffect, useMemo, useRef } from 'react';
+          import { Animated, Easing, StyleSheet, View, useWindowDimensions } from 'react-native';
+
+          /** Faint blueprint grid with a slow scan line sweeping down the whole screen. */
+          function HudGridInner() {
+            const { width, height } = useWindowDimensions();
+            const sweep = useRef(new Animated.Value(0)).current;
+
+            useEffect(() => {
+              sweep.setValue(0);
+              const a = Animated.loop(
+                Animated.timing(sweep, { toValue: 1, duration: 7000, easing: Easing.linear, useNativeDriver: true }),
+              );
+              a.start();
+              return () => a.stop();
+            }, [sweep]);
+
+            const lines = useMemo(() => {
+              const step = 40;
+              const out: React.ReactNode[] = [];
+              for (let i = 0; i <= Math.ceil(height / step); i++) {
+                out.push(<View key={'h' + i} style={{ position: 'absolute', left: 0, right: 0, top: i * step, height: StyleSheet.hairlineWidth, backgroundColor: 'rgba(25,211,255,0.08)' }} />);
+              }
+              for (let i = 0; i <= Math.ceil(width / step); i++) {
+                out.push(<View key={'v' + i} style={{ position: 'absolute', top: 0, bottom: 0, left: i * step, width: StyleSheet.hairlineWidth, backgroundColor: 'rgba(25,211,255,0.08)' }} />);
+              }
+              return out;
+            }, [width, height]);
+
+            const y = sweep.interpolate({ inputRange: [0, 1], outputRange: [-4, height] });
+
+            return (
+              <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+                {lines}
+                <Animated.View style={{ position: 'absolute', left: 0, right: 0, height: 2, backgroundColor: 'rgba(25,211,255,0.16)', transform: [{ translateY: y }] }} />
+              </View>
+            );
+          }
+          export const HudGrid = React.memo(HudGridInner);
+
+          /** Four L-shaped HUD corner brackets that frame a panel. */
+          export function Corners({ color = '#19D3FF', size = 14, thickness = 2 }: { color?: string; size?: number; thickness?: number }) {
+            const base = { position: 'absolute' as const, width: size, height: size, borderColor: color };
+            return (
+              <>
+                <View pointerEvents="none" style={[base, { top: 0, left: 0, borderTopWidth: thickness, borderLeftWidth: thickness }]} />
+                <View pointerEvents="none" style={[base, { top: 0, right: 0, borderTopWidth: thickness, borderRightWidth: thickness }]} />
+                <View pointerEvents="none" style={[base, { bottom: 0, left: 0, borderBottomWidth: thickness, borderLeftWidth: thickness }]} />
+                <View pointerEvents="none" style={[base, { bottom: 0, right: 0, borderBottomWidth: thickness, borderRightWidth: thickness }]} />
+              </>
+            );
+          }
+          JARVIS_EOF
           mkdir -p "$(dirname 'src/ui/MainScreen.tsx')"
           cat > 'src/ui/MainScreen.tsx' <<'JARVIS_EOF'
           import React, { useCallback, useEffect, useRef, useState } from 'react';
-          import { Alert, FlatList, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, StyleSheet, Text, TextInput, View } from 'react-native';
-          import DocumentPicker from 'react-native-document-picker';
-          import RNFS from '@dr.pogodin/react-native-fs';
-          import Orb, { OrbState } from './Orb';
+          import {
+            Alert, Animated, Easing, FlatList, KeyboardAvoidingView, Platform, Pressable, SafeAreaView,
+            StyleSheet, Text, TextInput, View, useWindowDimensions,
+          } from 'react-native';
+          import Orb, { OrbState, STATE_COLOR } from './Orb';
+          import { HudGrid, Corners } from './Hud';
           import { selectModels } from '../ai/modelSelector';
           import { ensureModel } from '../ai/download';
           import { loadLLM } from '../ai/llm';
-          import { loadSTT, startListening, stopListening } from '../ai/stt';
-          import { speak, stopSpeaking, initVoice } from '../ai/tts';
-          import { respond } from '../ai/agent';
+          import { loadSTT, startListening, stopAndTranscribe, cancelListening } from '../ai/stt';
+          import { speak, stopSpeaking, initVoice, voiceEngine } from '../ai/tts';
+          import { respond, docLimit, Attachment } from '../ai/agent';
+          import { pickTextFile } from '../ai/files';
           import { events } from '../tools';
           import { initDb, recentMessages, clearHistory } from '../memory/db';
 
-          type Row = { id: string; role: 'user' | 'assistant'; text: string };
+          // All user-facing text lives here (keeps JSX free of non-ASCII characters).
+          const T = {
+            title: 'J.A.R.V.I.S',
+            sub: 'JUST A RATHER VERY INTELLIGENT SYSTEM',
+            boot: 'Ba\u015Flat\u0131l\u0131yor\u2026',
+            ready: 'Haz\u0131r. Dinliyorum.',
+            online: '\u25CF ONLINE',
+            placeholder: 'Komut yaz veya mikrofona dokun\u2026',
+            empty: 'Komut bekleniyor. Bir \u015Fey s\u00F6yle, yaz ya da dosya eklemek i\u00E7in \uD83D\uDCCE simgesine dokun.',
+            listening: 'Dinliyorum\u2026 (bitirmek i\u00E7in tekrar dokun)',
+            transcribing: '\u00C7evriliyor\u2026',
+            thinking: 'D\u00FC\u015F\u00FCn\u00FCyorum\u2026',
+            speaking: 'Konu\u015Fuyorum\u2026',
+            loadingModels: 'Modeller belle\u011Fe y\u00FCkleniyor\u2026',
+            notReady: 'Modeller hen\u00FCz haz\u0131r de\u011Fil, bekle.',
+            greet: 'Sistemler \u00E7evrimi\u00E7i. Sizi dinliyorum efendim.',
+            voiceTest: 'Ses sistemi \u00E7al\u0131\u015F\u0131yor efendim.',
+            summarize: 'Bu dosyay\u0131 k\u0131saca \u00F6zetle.',
+            noAudio: 'Mikrofondan ses gelmiyor. Ayarlar > JARVIS > Mikrofon iznini a\u00E7, sonra tekrar dene.',
+            tooShort: 'Ses \u00E7ok k\u0131sayd\u0131, tekrar dene.',
+            notUnderstood: 'Seni anlayamad\u0131m, tekrar dene.',
+            micErr: 'Mikrofon hatas\u0131: ',
+            sttErr: 'Ses \u00E7\u00F6z\u00FCmleme hatas\u0131: ',
+            voiceErr: 'Ses hatas\u0131: ',
+            error: 'Hata: ',
+            fileErr: 'Dosya hatas\u0131: ',
+            delErr: 'Silme hatas\u0131: ',
+            cleared: 'Ge\u00E7mi\u015F silindi.',
+            aiTag: 'JARVIS',
+            fileTag: 'DOSYA  ',
+            clip: '\uD83D\uDCCE',
+            mic: '\uD83C\uDFA4',
+            stop: '\u25A0',
+            send: '\u27A4',
+            trash: '\uD83D\uDDD1\uFE0F',
+            x: '\u2715',
+            dots: '\u2026',
+            confirmTitle: 'Sohbeti sil',
+            confirmBody: 'T\u00FCm konu\u015Fma ge\u00E7mi\u015Fi ve \u00F6zetler silinsin mi? (Notlar\u0131n kal\u0131r)',
+            cancel: 'Vazge\u00E7',
+            del: 'Sil',
+          };
+
+          const MONO = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
+
+          type Row = { id: string; role: 'user' | 'assistant'; text: string; file?: string };
           let uid = 0;
           const nid = () => String(++uid);
 
+          const chipLabel = (a: Attachment) => {
+            const n = a.text.length;
+            const lim = docLimit();
+            return `${a.name}  \u00B7  ${n} karakter` + (n > lim ? `  \u00B7  ilk ${lim} okunur` : '');
+          };
+
           export default function MainScreen() {
+            const { height } = useWindowDimensions();
+            const orbSize = Math.round(Math.min(300, Math.max(200, height * 0.31)));
+            const level = useRef(new Animated.Value(0)).current;
+
             const [state, setState] = useState<OrbState>('loading');
-            const [status, setStatus] = useState('BaÅlatÄ±lÄ±yorâ¦');
+            const [status, setStatus] = useState(T.boot);
             const [rows, setRows] = useState<Row[]>([]);
             const [input, setInput] = useState('');
             const [ready, setReady] = useState(false);
-            const listRef = useRef<FlatList<Row>>(null);
+            const [info, setInfo] = useState('');
+            const [voiceTag, setVoiceTag] = useState('...');
+            const [attachment, setAttachment] = useState<Attachment | null>(null);
 
+            const listRef = useRef<FlatList<Row>>(null);
+            const stateRef = useRef<OrbState>('loading');
+            stateRef.current = state;
+            const listeningRef = useRef(false);
+            const attachRef = useRef<Attachment | null>(null);
+            attachRef.current = attachment;
+            const sendRef = useRef<(t: string) => void>(() => {});
+            const finishRef = useRef<() => void>(() => {});
+
+            const accent = STATE_COLOR[state];
+
+            const levelTo = useCallback((v: number) => {
+              Animated.timing(level, { toValue: v, duration: 90, easing: Easing.out(Easing.quad), useNativeDriver: true }).start();
+            }, [level]);
+
+            // ---- boot ----
             useEffect(() => {
               (async () => {
                 try {
@@ -597,99 +970,181 @@ jobs:
                   const hist = await recentMessages(30);
                   setRows(hist.map(m => ({ id: nid(), role: m.role, text: m.content })));
                   const sel = await selectModels();
-                  setStatus(`${sel.ramGb.toFixed(1)} GB RAM â ${sel.llm.name} + ${sel.stt.name}`);
+                  setInfo(`${sel.ramGb.toFixed(1)} GB \u00B7 ${sel.llm.name}`);
+                  setStatus(`${sel.ramGb.toFixed(1)} GB RAM \u2192 ${sel.llm.name} + ${sel.stt.name}`);
                   const llmPath = await ensureModel(sel.llm.url, sel.llm.file, (p, m) => setStatus(`${sel.llm.name} indiriliyor: ${m} MB${p > 0 ? ` (%${Math.round(p * 100)})` : ''}`));
                   const sttPath = await ensureModel(sel.stt.url, sel.stt.file, (p, m) => setStatus(`${sel.stt.name} indiriliyor: ${m} MB${p > 0 ? ` (%${Math.round(p * 100)})` : ''}`));
-                  setStatus('Modeller belleÄe yÃ¼kleniyorâ¦');
+                  setStatus(T.loadingModels);
                   await loadLLM(llmPath, sel.llm.ctx);
                   await loadSTT(sttPath);
-                  setReady(true); setState('idle'); setStatus('HazÄ±r. Dinliyorum.');
-                  initVoice(s => setStatus(s));
-                } catch (e: any) { setStatus('Hata: ' + (e?.message ?? e)); }
+                  setReady(true); setState('idle'); setStatus(T.ready);
+                  initVoice(s => setStatus(s)).then(ok => {
+                    setVoiceTag(ok ? 'PIPER' : 'iOS');
+                    if (stateRef.current === 'idle' && !listeningRef.current) {
+                      setState('speaking'); setStatus(T.speaking);
+                      speak(T.greet, () => { setState('idle'); setStatus(T.ready); }, s => setStatus(s)).catch(() => setState('idle'));
+                    }
+                  });
+                } catch (e: any) { setStatus(T.error + (e?.message ?? e)); }
               })();
             }, []);
 
             useEffect(() => { events.onClear = () => setRows([]); return () => { events.onClear = null; }; }, []);
 
+            // ---- send ----
             const send = useCallback(async (text: string) => {
-              const t = text.trim();
+              const att = attachRef.current;
+              const t = text.trim() || (att ? T.summarize : '');
               if (!t) return;
-              if (!ready) { setStatus('Modeller henÃ¼z hazÄ±r deÄil, bekle.'); return; }
+              if (!ready) { setStatus(T.notReady); return; }
+              if (listeningRef.current) { listeningRef.current = false; cancelListening().catch(() => {}); }
               setInput('');
               try { stopSpeaking(); } catch {}
               const aId = nid();
-              setRows(r => [...r, { id: nid(), role: 'user', text: t }, { id: aId, role: 'assistant', text: '' }]);
-              setState('thinking'); setStatus('DÃ¼ÅÃ¼nÃ¼yorumâ¦');
+              setRows(r => [...r, { id: nid(), role: 'user', text: t, file: att?.name }, { id: aId, role: 'assistant', text: '' }]);
+              setState('thinking'); setStatus(T.thinking);
               try {
-                const reply = await respond(t, tok => setRows(r => r.map(x => (x.id === aId ? { ...x, text: x.text + tok } : x))));
+                const reply = await respond(t, tok => setRows(r => r.map(x => (x.id === aId ? { ...x, text: x.text + tok } : x))), att);
                 setRows(r => (r.some(x => x.id === aId) ? r.map(x => (x.id === aId ? { ...x, text: reply } : x)) : [...r, { id: aId, role: 'assistant', text: reply }]));
-                setState('speaking'); setStatus('KonuÅuyorumâ¦');
-                try { await speak(reply, () => { setState('idle'); setStatus('HazÄ±r.'); }, s => setStatus(s)); }
-                catch (e: any) { setState('idle'); setStatus('Ses hatasÄ±: ' + (e?.message ?? e)); }
-              } catch (e: any) { setState('idle'); setStatus('Hata: ' + (e?.message ?? e)); }
+                setState('speaking'); setStatus(T.speaking);
+                try { await speak(reply, () => { setState('idle'); setStatus(T.ready); }, s => setStatus(s)); }
+                catch (e: any) { setState('idle'); setStatus(T.voiceErr + (e?.message ?? e)); }
+              } catch (e: any) { setState('idle'); setStatus(T.error + (e?.message ?? e)); }
             }, [ready]);
+            sendRef.current = send;
 
-            const pickFile = useCallback(async () => {
+            // ---- microphone (push to talk, auto-stops after you go quiet) ----
+            const finishListening = useCallback(async () => {
+              if (!listeningRef.current) return;
+              listeningRef.current = false;
+              levelTo(0);
+              setState('thinking'); setStatus(T.transcribing);
               try {
-                const file = await DocumentPicker.pickSingle({ type: [DocumentPicker.types.plainText, DocumentPicker.types.csv, DocumentPicker.types.json] });
-                if (!file) return;
-                const uri = file.fileCopyUri || file.uri;
-                const content = await RNFS.readFile(uri, 'utf8');
-                if (!content.trim()) { setStatus('SeÃ§ilen dosya boÅ.'); return; }
-                const clipped = content.length > 24000 ? content.slice(0, 24000) + '\n[Dosya iÃ§eriÄi 24.000 karakterle sÄ±nÄ±rlandÄ±.]' : content;
-                await send(`Dosya: ${file.name || 'seÃ§ilen dosya'}\nÄ°Ã§eriÄini incele ve Ã¶zetle:\n${clipped}`);
+                const r = await stopAndTranscribe();
+                if (r.text) { setInput(''); sendRef.current(r.text); return; }
+                setState('idle');
+                setStatus(r.reason === 'silent' ? T.noAudio : r.reason === 'short' ? T.tooShort : T.notUnderstood);
+              } catch (e: any) { setState('idle'); setStatus(T.sttErr + (e?.message ?? e)); }
+            }, [levelTo]);
+            finishRef.current = finishListening;
+
+            const toggleMic = useCallback(async () => {
+              if (listeningRef.current) { await finishListening(); return; }
+              if (!ready) { setStatus(T.notReady); return; }
+              if (stateRef.current === 'thinking') return;
+              stopSpeaking();
+              try {
+                await startListening(v => levelTo(v), () => finishRef.current());
+                listeningRef.current = true;
+                setState('listening'); setStatus(T.listening);
               } catch (e: any) {
-                if (DocumentPicker.isCancel(e)) return;
-                setStatus('Dosya aÃ§Ä±lamadÄ±: ' + (e?.message ?? e));
+                listeningRef.current = false; setState('idle'); setStatus(T.micErr + (e?.message ?? e));
               }
-            }, [send]);
+            }, [ready, finishListening, levelTo]);
+
+            // ---- file attach ----
+            const attach = useCallback(async () => {
+              try {
+                const f = await pickTextFile();
+                if (!f) return;
+                setAttachment({ name: f.name, text: f.text });
+                setStatus(`Dosya eklendi: ${f.name}. Sorunu yaz veya s\u00F6yle, bo\u015F b\u0131rak\u0131p g\u00F6nderirsen \u00F6zetlerim.`);
+              } catch (e: any) { setStatus(T.fileErr + (e?.message ?? e)); }
+            }, []);
+
+            // ---- voice test (tap the voice tag) ----
+            const testVoice = useCallback(() => {
+              if (listeningRef.current || stateRef.current === 'thinking') return;
+              setState('speaking'); setStatus(T.speaking);
+              speak(T.voiceTest, () => { setState('idle'); setStatus(T.ready); }, s => setStatus(s))
+                .then(() => setVoiceTag(voiceEngine() === 'piper' ? 'PIPER' : 'iOS'))
+                .catch(() => setState('idle'));
+            }, []);
 
             const clearChat = () => {
-              Alert.alert('Sohbeti sil', 'TÃ¼m konuÅma geÃ§miÅi ve Ã¶zetler silinsin mi? (NotlarÄ±n kalÄ±r)', [
-                { text: 'VazgeÃ§', style: 'cancel' },
+              Alert.alert(T.confirmTitle, T.confirmBody, [
+                { text: T.cancel, style: 'cancel' },
                 {
-                  text: 'Sil', style: 'destructive',
+                  text: T.del, style: 'destructive',
                   onPress: async () => {
                     stopSpeaking();
-                    try { await clearHistory(); setRows([]); setState('idle'); setStatus('GeÃ§miÅ silindi.'); }
-                    catch (e: any) { setStatus('Silme hatasÄ±: ' + (e?.message ?? e)); }
+                    try { await clearHistory(); setRows([]); setState('idle'); setStatus(T.cleared); }
+                    catch (e: any) { setStatus(T.delErr + (e?.message ?? e)); }
                   },
                 },
               ]);
             };
 
-            const toggleMic = useCallback(async () => {
-              if (state === 'listening') { setState('thinking'); setStatus('Ãevriliyorâ¦'); stopListening(); return; }
-              if (!ready) return;
-              stopSpeaking();
-              setState('listening'); setStatus('Dinliyorumâ¦ (bitirmek iÃ§in tekrar dokun)');
-              try {
-                await startListening(p => setInput(p), final => { setState('idle'); if (final) send(final); else setStatus('Ses algÄ±lanmadÄ±.'); });
-              } catch (e: any) { setState('idle'); setStatus('Mikrofon hatasÄ±: ' + (e?.message ?? e)); }
-            }, [state, ready, send]);
+            const listening = state === 'listening';
 
             return (
               <SafeAreaView style={s.root}>
+                <HudGrid />
                 <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-                  <View style={s.header}><Text style={s.title}>J.A.R.V.I.S</Text><Pressable style={s.trash} onPress={clearChat}><Text style={{ fontSize: 18 }}>ð</Text></Pressable></View>
-                  <Orb state={state} />
-                  <Text style={s.status}>{status}</Text>
-                  <FlatList
-                    ref={listRef} style={s.list} data={rows} keyExtractor={r => r.id}
-                    onContentSizeChange={() => listRef.current?.scrollToEnd({ animated: true })}
-                    renderItem={({ item }) => (
-                      <View style={[s.bubble, item.role === 'user' ? s.user : s.ai]}>
-                        <Text style={s.txt}>{item.text || 'â¦'}</Text>
-                      </View>
-                    )}
-                  />
+                  <View style={s.header}>
+                    <Text style={[s.title, { color: accent, textShadowColor: accent }]}>{T.title}</Text>
+                    <Text style={s.sub}>{T.sub}</Text>
+                    <Pressable style={s.trash} onPress={clearChat} hitSlop={8}><Text style={{ fontSize: 16 }}>{T.trash}</Text></Pressable>
+                  </View>
+
+                  <View style={s.telemetry}>
+                    <Text style={[s.tele, { color: accent }]}>{T.online}</Text>
+                    <Text style={[s.tele, { flex: 1, textAlign: 'center' }]} numberOfLines={1}>{info}</Text>
+                    <Pressable onPress={testVoice} hitSlop={8}>
+                      <Text style={[s.tele, { color: accent }]}>{'SES ' + voiceTag}</Text>
+                    </Pressable>
+                  </View>
+
+                  <Orb state={state} level={level} size={orbSize} />
+
+                  <Text style={[s.status, { color: accent }]} numberOfLines={3}>{'\u203A ' + status}</Text>
+
+                  <View style={s.log}>
+                    <Corners color={accent} />
+                    <FlatList
+                      ref={listRef}
+                      data={rows}
+                      keyExtractor={r => r.id}
+                      onContentSizeChange={() => listRef.current?.scrollToEnd({ animated: true })}
+                      ListEmptyComponent={<Text style={s.emptyTxt}>{T.empty}</Text>}
+                      renderItem={({ item }) => item.role === 'user' ? (
+                        <View style={[s.line, s.lineUser]}>
+                          {item.file ? <Text style={s.fileTag}>{T.fileTag + item.file}</Text> : null}
+                          <Text style={s.userTxt}>{item.text}</Text>
+                        </View>
+                      ) : (
+                        <View style={[s.line, s.lineAi, { borderLeftColor: accent }]}>
+                          <Text style={[s.aiTag, { color: accent }]}>{T.aiTag}</Text>
+                          <Text style={s.aiTxt}>{item.text || T.dots}</Text>
+                        </View>
+                      )}
+                    />
+                  </View>
+
+                  {attachment ? (
+                    <View style={[s.chip, { borderColor: accent }]}>
+                      <Text style={[s.chipTxt, { color: accent }]} numberOfLines={1}>{T.fileTag + chipLabel(attachment)}</Text>
+                      <Pressable onPress={() => setAttachment(null)} hitSlop={12}><Text style={s.chipX}>{T.x}</Text></Pressable>
+                    </View>
+                  ) : null}
+
                   <View style={s.bar}>
-                    <Pressable style={s.file} onPress={pickFile} accessibilityLabel="Dosya seÃ§"><Text style={{ fontSize: 20, color: '#00e5ff' }}>ï¼</Text></Pressable>
-                    <TextInput style={s.input} value={input} onChangeText={setInput} placeholder="Yaz veya konuÅâ¦" placeholderTextColor="#557"
-                      onSubmitEditing={() => send(input)} returnKeyType="send" editable={ready} />
-                    <Pressable style={s.send} onPress={() => send(input)}><Text style={{ fontSize: 20, color: '#00e5ff' }}>â¤</Text></Pressable>
-                    <Pressable style={[s.mic, state === 'listening' && s.micOn]} onPress={toggleMic}>
-                      <Text style={{ fontSize: 22 }}>{state === 'listening' ? 'â ' : 'ð'}</Text>
+                    <Pressable style={[s.sq, { borderColor: accent }]} onPress={attach}><Text style={s.sqTxt}>{T.clip}</Text></Pressable>
+                    <TextInput
+                      style={[s.input, { borderColor: accent }]}
+                      value={input}
+                      onChangeText={setInput}
+                      placeholder={T.placeholder}
+                      placeholderTextColor="#3E6577"
+                      onSubmitEditing={() => send(input)}
+                      returnKeyType="send"
+                      editable={ready && !listening}
+                    />
+                    <Pressable style={[s.sq, { borderColor: accent }]} onPress={() => send(input)}>
+                      <Text style={[s.sqTxt, { color: accent }]}>{T.send}</Text>
+                    </Pressable>
+                    <Pressable style={[s.mic, { borderColor: accent }, listening && { backgroundColor: STATE_COLOR.listening }]} onPress={toggleMic}>
+                      <Text style={[s.micTxt, listening && { color: '#02060C' }]}>{listening ? T.stop : T.mic}</Text>
                     </Pressable>
                   </View>
                 </KeyboardAvoidingView>
@@ -698,72 +1153,181 @@ jobs:
           }
 
           const s = StyleSheet.create({
-            root: { flex: 1, backgroundColor: '#05080f' },
-            title: { color: '#00e5ff', textAlign: 'center', fontSize: 20, letterSpacing: 6, fontWeight: '700', marginTop: 8 },
-            status: { color: '#7fa8b8', textAlign: 'center', fontSize: 12, marginVertical: 6, paddingHorizontal: 16 },
-            list: { flex: 1, paddingHorizontal: 12 },
-            bubble: { maxWidth: '85%', padding: 10, borderRadius: 14, marginVertical: 4 },
-            user: { alignSelf: 'flex-end', backgroundColor: '#0b3a4a' },
-            ai: { alignSelf: 'flex-start', backgroundColor: '#12182a', borderWidth: 1, borderColor: '#1c2b4a' },
-            txt: { color: '#e6f7ff', fontSize: 15 },
+            root: { flex: 1, backgroundColor: '#02060C' },
+            header: { alignItems: 'center', justifyContent: 'center', paddingTop: 6 },
+            title: { fontFamily: MONO, fontSize: 22, fontWeight: '300', letterSpacing: 10, textShadowRadius: 14, textShadowOffset: { width: 0, height: 0 } },
+            sub: { fontFamily: MONO, fontSize: 8, letterSpacing: 2, color: '#4F7A8C', marginTop: 3 },
+            trash: { position: 'absolute', right: 14, top: 8, width: 34, height: 34, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#12313F', backgroundColor: 'rgba(3,18,28,0.8)' },
+            telemetry: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 18, marginTop: 8, gap: 8 },
+            tele: { fontFamily: MONO, fontSize: 10, color: '#4F9DB5', letterSpacing: 1 },
+            status: { fontFamily: MONO, fontSize: 11, textAlign: 'center', marginTop: 2, marginBottom: 6, paddingHorizontal: 18, opacity: 0.9 },
+            log: { flex: 1, marginHorizontal: 12, padding: 8, backgroundColor: 'rgba(3,18,28,0.72)', borderWidth: StyleSheet.hairlineWidth, borderColor: 'rgba(25,211,255,0.25)' },
+            emptyTxt: { fontFamily: MONO, fontSize: 12, color: '#4F7A8C', textAlign: 'center', marginTop: 10, lineHeight: 18 },
+            line: { marginVertical: 5, paddingVertical: 2 },
+            lineUser: { alignSelf: 'flex-end', maxWidth: '88%', borderRightWidth: 2, borderRightColor: '#2B5566', paddingRight: 10 },
+            lineAi: { alignSelf: 'flex-start', maxWidth: '94%', borderLeftWidth: 2, paddingLeft: 10 },
+            aiTag: { fontFamily: MONO, fontSize: 9, letterSpacing: 3, marginBottom: 2, opacity: 0.8 },
+            aiTxt: { fontFamily: MONO, fontSize: 13, lineHeight: 19, color: '#D8F6FF' },
+            userTxt: { fontFamily: MONO, fontSize: 13, lineHeight: 19, color: '#8FB8C8', textAlign: 'right' },
+            fileTag: { fontFamily: MONO, fontSize: 9, letterSpacing: 1, color: '#FFC857', textAlign: 'right', marginBottom: 2 },
+            chip: { flexDirection: 'row', alignItems: 'center', marginHorizontal: 12, marginTop: 6, paddingHorizontal: 10, paddingVertical: 6, borderWidth: 1, backgroundColor: 'rgba(3,18,28,0.85)' },
+            chipTxt: { flex: 1, fontFamily: MONO, fontSize: 10, letterSpacing: 0.5 },
+            chipX: { fontFamily: MONO, fontSize: 14, color: '#8FB8C8', paddingLeft: 10 },
             bar: { flexDirection: 'row', padding: 10, gap: 8, alignItems: 'center' },
-            file: { width: 40, height: 44, borderRadius: 22, backgroundColor: '#0d1424', borderWidth: 1, borderColor: '#00e5ff', alignItems: 'center', justifyContent: 'center' },
-            input: { flex: 1, backgroundColor: '#0d1424', color: '#e6f7ff', borderRadius: 22, paddingHorizontal: 16, height: 44, borderWidth: 1, borderColor: '#1c2b4a' },
-            mic: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#0d1424', borderWidth: 1, borderColor: '#00e5ff', alignItems: 'center', justifyContent: 'center' },
-            micOn: { backgroundColor: '#00ff9d' },
-            header: { alignItems: 'center', justifyContent: 'center' },
-            trash: { position: 'absolute', right: 16, top: 6, width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', backgroundColor: '#0d1424', borderWidth: 1, borderColor: '#1c2b4a' },
-            send: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#0d1424', borderWidth: 1, borderColor: '#1c2b4a', alignItems: 'center', justifyContent: 'center' },
+            input: { flex: 1, height: 44, paddingHorizontal: 12, fontFamily: MONO, fontSize: 13, color: '#E6F7FF', backgroundColor: 'rgba(3,18,28,0.85)', borderWidth: 1 },
+            sq: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center', borderWidth: 1, backgroundColor: 'rgba(3,18,28,0.85)' },
+            sqTxt: { fontSize: 18, color: '#E6F7FF' },
+            mic: { width: 56, height: 56, borderRadius: 28, borderWidth: 2, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(3,18,28,0.9)' },
+            micTxt: { fontSize: 24, color: '#E6F7FF' },
           });
           JARVIS_EOF
           mkdir -p "$(dirname 'src/ui/Orb.tsx')"
           cat > 'src/ui/Orb.tsx' <<'JARVIS_EOF'
-          import React, { useEffect, useRef } from 'react';
-          import { Animated, Easing, StyleSheet, View } from 'react-native';
+          import React, { useEffect, useMemo, useRef } from 'react';
+          import { Animated, Easing, View } from 'react-native';
 
           export type OrbState = 'loading' | 'idle' | 'listening' | 'thinking' | 'speaking';
-          const COLORS: Record<OrbState, string> = {
-            loading: '#5b6b7a', idle: '#00e5ff', listening: '#00ff9d', thinking: '#b388ff', speaking: '#ffb300',
+
+          export const STATE_COLOR: Record<OrbState, string> = {
+            loading: '#5E7C8C',
+            idle: '#19D3FF',
+            listening: '#3CFFC8',
+            thinking: '#8FA8FF',
+            speaking: '#FFC857',
           };
 
-          export default function Orb({ state }: { state: OrbState }) {
-            const pulse = useRef(new Animated.Value(0)).current;
-            const spin = useRef(new Animated.Value(0)).current;
+          const BASE = 300; // all geometry below is designed for a 300 px reactor
+          type Props = { state: OrbState; level: Animated.Value; size?: number };
+
+          function spinLoop(v: Animated.Value, ms: number) {
+            v.setValue(0);
+            const a = Animated.loop(Animated.timing(v, { toValue: 1, duration: ms, easing: Easing.linear, useNativeDriver: true }));
+            a.start();
+            return a;
+          }
+
+          /**
+           * Arc-reactor style core: equalizer ring (reacts to `level`), tick ring, rotating arcs and a pulsing core.
+           * `level` (0..1) is driven by the microphone while listening and by a soft simulation otherwise.
+           */
+          function Orb({ state, level, size = 280 }: Props) {
+            const k = size / BASE;
+            const px = (n: number) => Math.round(n * k);
+            const c = STATE_COLOR[state];
+
+            const spinA = useRef(new Animated.Value(0)).current;
+            const spinB = useRef(new Animated.Value(0)).current;
+            const spinT = useRef(new Animated.Value(0)).current;
 
             useEffect(() => {
-              const speed = state === 'idle' || state === 'loading' ? 2200 : state === 'thinking' ? 700 : 900;
-              const p = Animated.loop(Animated.sequence([
-                Animated.timing(pulse, { toValue: 1, duration: speed, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
-                Animated.timing(pulse, { toValue: 0, duration: speed, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
-              ]));
-              const s = Animated.loop(Animated.timing(spin, { toValue: 1, duration: state === 'thinking' ? 1500 : 9000, easing: Easing.linear, useNativeDriver: true }));
-              p.start(); s.start();
-              return () => { p.stop(); s.stop(); };
-            }, [state, pulse, spin]);
+              const fast = state === 'thinking';
+              const a = spinLoop(spinA, fast ? 1800 : 14000);
+              const b = spinLoop(spinB, fast ? 2600 : 22000);
+              const t = spinLoop(spinT, fast ? 1100 : state === 'listening' ? 5000 : 9000);
+              return () => { a.stop(); b.stop(); t.stop(); };
+            }, [state, spinA, spinB, spinT]);
 
-            const c = COLORS[state];
-            const scale = pulse.interpolate({ inputRange: [0, 1], outputRange: [0.92, state === 'listening' ? 1.25 : 1.1] });
-            const glow = pulse.interpolate({ inputRange: [0, 1], outputRange: [0.25, 0.7] });
-            const rot = spin.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] });
-            const rotRev = spin.interpolate({ inputRange: [0, 1], outputRange: ['360deg', '0deg'] });
+            // Simulated level when the mic is not driving it
+            useEffect(() => {
+              if (state === 'listening') return;
+              level.stopAnimation();
+              let stop = false;
+              const [lo, hi] = state === 'speaking' ? [0.35, 0.95] : state === 'thinking' ? [0.15, 0.5] : [0.04, 0.16];
+              const step = () => {
+                if (stop) return;
+                const v = lo + Math.random() * (hi - lo);
+                const d = state === 'speaking' ? 90 + Math.random() * 120 : state === 'thinking' ? 160 : 700;
+                Animated.timing(level, { toValue: v, duration: d, easing: Easing.inOut(Easing.quad), useNativeDriver: true })
+                  .start(({ finished }) => { if (finished) step(); });
+              };
+              step();
+              return () => { stop = true; level.stopAnimation(); };
+            }, [state, level]);
+
+            const bars = useMemo(
+              () => Array.from({ length: 60 }, (_, i) => {
+                const lo = 0.3 + ((i * 37) % 11) / 36;
+                const hi = 1.0 + ((i * 53) % 9) / 7.5;
+                return { i, deg: i * 6, scale: level.interpolate({ inputRange: [0, 1], outputRange: [lo, hi] }) };
+              }),
+              [level],
+            );
+            const ticks = useMemo(() => Array.from({ length: 72 }, (_, i) => ({ i, deg: i * 5, major: i % 6 === 0 })), []);
+
+            const rot = (v: Animated.Value, rev = false) =>
+              v.interpolate({ inputRange: [0, 1], outputRange: rev ? ['360deg', '0deg'] : ['0deg', '360deg'] });
+            const glowOp = level.interpolate({ inputRange: [0, 1], outputRange: [0.16, 0.55] });
+            const glowScale = level.interpolate({ inputRange: [0, 1], outputRange: [0.92, 1.12] });
+            const coreScale = level.interpolate({ inputRange: [0, 1], outputRange: [0.9, 1.18] });
+
+            const D = px(240);
+            const abs = { position: 'absolute' as const };
 
             return (
-              <View style={styles.wrap}>
-                <Animated.View style={[styles.glow, { backgroundColor: c, opacity: glow, transform: [{ scale }] }]} />
-                <Animated.View style={[styles.ring, { borderColor: c, borderStyle: 'dashed', transform: [{ rotate: rot }] }]} />
-                <Animated.View style={[styles.ring2, { borderColor: c, transform: [{ rotate: rotRev }] }]} />
-                <Animated.View style={[styles.core, { backgroundColor: c, transform: [{ scale }] }]} />
+              <View style={{ width: size, height: size, alignItems: 'center', justifyContent: 'center', alignSelf: 'center' }}>
+                {/* soft glow */}
+                <Animated.View style={[abs, { width: px(250), height: px(250), borderRadius: px(125), backgroundColor: c, opacity: glowOp, transform: [{ scale: glowScale }] }]} />
+
+                {/* equalizer ring */}
+                {bars.map(b => (
+                  <Animated.View
+                    key={b.i}
+                    style={[abs, {
+                      width: Math.max(2, px(3)), height: px(14), borderRadius: 2, backgroundColor: c, opacity: 0.85,
+                      transform: [{ rotate: `${b.deg}deg` }, { translateY: -px(134) }, { scaleY: b.scale }],
+                    }]}
+                  />
+                ))}
+
+                {/* tick ring */}
+                <Animated.View style={[abs, { width: D, height: D, alignItems: 'center', justifyContent: 'center', transform: [{ rotate: rot(spinB) }] }]}>
+                  {ticks.map(t => (
+                    <View
+                      key={t.i}
+                      style={[abs, {
+                        width: t.major ? px(2.5) : px(1.5), height: t.major ? px(12) : px(6), backgroundColor: c, opacity: t.major ? 0.9 : 0.45,
+                        transform: [{ rotate: `${t.deg}deg` }, { translateY: -px(112) }],
+                      }]}
+                    />
+                  ))}
+                </Animated.View>
+
+                {/* static thin ring */}
+                <View style={[abs, { width: px(222), height: px(222), borderRadius: px(111), borderWidth: 1, borderColor: c, opacity: 0.25 }]} />
+
+                {/* arc ring (two opposite arcs) */}
+                <Animated.View style={[abs, {
+                  width: px(208), height: px(208), borderRadius: px(104), borderWidth: px(3), borderColor: 'transparent',
+                  borderTopColor: c, borderBottomColor: c, transform: [{ rotate: rot(spinA) }],
+                }]} />
+
+                {/* dashed ring */}
+                <Animated.View style={[abs, {
+                  width: px(176), height: px(176), borderRadius: px(88), borderWidth: 1.5, borderStyle: 'dashed', borderColor: c, opacity: 0.6,
+                  transform: [{ rotate: rot(spinA, true) }],
+                }]} />
+
+                {/* inner heavy arc */}
+                <Animated.View style={[abs, {
+                  width: px(136), height: px(136), borderRadius: px(68), borderWidth: px(4), borderColor: 'transparent',
+                  borderLeftColor: c, borderTopColor: c, transform: [{ rotate: rot(spinT, true) }],
+                }]} />
+
+                {/* core */}
+                <Animated.View style={[abs, {
+                  width: px(86), height: px(86), borderRadius: px(43), borderWidth: px(2), borderColor: c, backgroundColor: c + '22',
+                  transform: [{ scale: coreScale }],
+                }]} />
+                <Animated.View style={[abs, {
+                  width: px(40), height: px(40), borderRadius: px(20), backgroundColor: '#EAFDFF',
+                  shadowColor: c, shadowOpacity: 1, shadowRadius: px(18), shadowOffset: { width: 0, height: 0 },
+                  transform: [{ scale: coreScale }],
+                }]} />
               </View>
             );
           }
 
-          const styles = StyleSheet.create({
-            wrap: { width: 220, height: 220, alignItems: 'center', justifyContent: 'center', alignSelf: 'center' },
-            glow: { position: 'absolute', width: 200, height: 200, borderRadius: 100 },
-            ring: { position: 'absolute', width: 210, height: 210, borderRadius: 105, borderWidth: 2 },
-            ring2: { position: 'absolute', width: 175, height: 175, borderRadius: 88, borderWidth: 3, borderTopColor: 'transparent', borderBottomColor: 'transparent' },
-            core: { width: 90, height: 90, borderRadius: 45 },
-          });
+          export default React.memo(Orb);
           JARVIS_EOF
 
       - name: Patch Info.plist
