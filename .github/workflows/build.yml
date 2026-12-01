@@ -1417,7 +1417,11 @@ jobs:
               }
               func prepare() async throws -> Bool {
                   if reference != nil { return true }
-                  guard FileManager.default.fileExists(atPath: saved.path) else { return false }
+                  if !FileManager.default.fileExists(atPath: saved.path) {
+                      guard let bundled = Bundle.main.url(forResource: "JarvisVoiceReference", withExtension: "mp3") else { return false }
+                      try await setReference(bundled.absoluteString)
+                      return true
+                  }
                   let loaded = try await getModel()
                   reference = try await loaded.encodeReference(url: saved)
                   return true
@@ -1530,6 +1534,10 @@ jobs:
             f = group.new_file(name)
             target.add_file_references([f])
           end
+          if File.file?('Jarvis/JarvisVoiceReference.mp3')
+            voice = group.new_file('JarvisVoiceReference.mp3')
+            target.resources_build_phase.add_file_reference(voice)
+          end
           pkg = project.new(Xcodeproj::Project::Object::XCLocalSwiftPackageReference)
           pkg.relative_path = 'speech-swift'
           project.root_object.package_references << pkg
@@ -1574,6 +1582,18 @@ jobs:
             sleep 45
           done
           test "$ok" = 1
+
+      - name: Fetch authorized default voice reference
+        working-directory: Jarvis/ios
+        run: |
+          set -e
+          VOICE=Jarvis/JarvisVoiceReference.mp3
+          if curl --fail --location --retry 3 --connect-timeout 20 --max-time 180 --output "$VOICE.tmp" 'https://resource2.heygen.ai/audio/d2844841984d40b8a357abcac44195fb/original.mp3' && echo 'c7fb3149397381db6600ca66bec6ac82a1b3a5692c237914d9458b3113a9b672  '"$VOICE.tmp" | shasum -a 256 -c -; then
+            mv "$VOICE.tmp" "$VOICE"
+          else
+            rm -f "$VOICE.tmp"
+            echo "::warning::Default voice unavailable or checksum mismatch; select authorized reference manually using the SES control."
+          fi
 
       - name: Link MOSS Core ML voice engine
         working-directory: Jarvis/ios
