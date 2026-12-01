@@ -1530,9 +1530,8 @@ jobs:
             f = group.new_file(name)
             target.add_file_references([f])
           end
-          pkg = project.new(Xcodeproj::Project::Object::XCRemoteSwiftPackageReference)
-          pkg.repositoryURL = 'https://github.com/soniqo/speech-swift.git'
-          pkg.requirement = {'kind' => 'revision', 'revision' => '8effd8f8cbcb6aa1b9355cc6120c2290f05eafd7'}
+          pkg = project.new(Xcodeproj::Project::Object::XCLocalSwiftPackageReference)
+          pkg.relative_path = 'speech-swift'
           project.root_object.package_references << pkg
           %w[MossTTSNano AudioCommon].each do |name|
             dep = project.new(Xcodeproj::Project::Object::XCSwiftPackageProductDependency)
@@ -1579,8 +1578,50 @@ jobs:
       - name: Link MOSS Core ML voice engine
         working-directory: Jarvis/ios
         run: |
+          set -euo pipefail
+          # Only AudioCommon and MOSS are used by Jarvis. Avoid unrelated binary
+          # artifacts, MLX runtimes, WhisperKit and server-side Swift packages.
+          git init speech-swift
+          git -C speech-swift remote add origin https://github.com/soniqo/speech-swift.git
+          git -C speech-swift fetch --depth 1 origin 8effd8f8cbcb6aa1b9355cc6120c2290f05eafd7
+          git -C speech-swift checkout --detach FETCH_HEAD
+          test "$(git -C speech-swift rev-parse HEAD)" = "8effd8f8cbcb6aa1b9355cc6120c2290f05eafd7"
+          cat > speech-swift/Package.swift <<'JARVIS_SPM_EOF'
+          // swift-tools-version: 5.10
+          import PackageDescription
+          let package = Package(
+              name: "Qwen3Speech",
+              platforms: [.macOS("15.0"), .iOS("18.0")],
+              products: [
+                  .library(name: "AudioCommon", targets: ["AudioCommon"]),
+                  .library(name: "MossTTSNano", targets: ["MossTTSNano"])
+              ],
+              dependencies: [
+                  .package(url: "https://github.com/huggingface/swift-transformers", exact: "1.4.0")
+              ],
+              targets: [
+                  .target(name: "AudioCommon", dependencies: [.product(name: "Hub", package: "swift-transformers")]),
+                  .target(name: "MossTTSNano", dependencies: ["AudioCommon"])
+              ]
+          )
+          JARVIS_SPM_EOF
           ruby install_clone.rb
-          xcodebuild -resolvePackageDependencies -workspace Jarvis.xcworkspace -scheme Jarvis
+          xcodebuild -version
+          swift --version
+          # Keep package resolution and compilation in the same isolated checkout.
+          SPM="$PWD/.jarvis-spm"
+          ok=0
+          for i in 1 2 3; do
+            if xcodebuild -resolvePackageDependencies -workspace Jarvis.xcworkspace -scheme Jarvis \
+              -clonedSourcePackagesDirPath "$SPM" -disablePackageRepositoryCache \
+              2>&1 | tee -a ../spm-resolve.log; then
+              ok=1
+              break
+            fi
+            rm -rf "$SPM"
+            sleep 10
+          done
+          test "$ok" = 1
 
       - name: Build (unsigned)
         working-directory: Jarvis/ios
@@ -1588,6 +1629,8 @@ jobs:
           set -o pipefail
           xcodebuild -workspace Jarvis.xcworkspace -scheme Jarvis \
             -configuration Release -sdk iphoneos \
+            -clonedSourcePackagesDirPath "$PWD/.jarvis-spm" \
+            -disablePackageRepositoryCache -disableAutomaticPackageResolution \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             2>&1 | tee ../xcodebuild.log | tail -n 60
@@ -1625,5 +1668,7 @@ jobs:
         if: always()
         with:
           name: build-log
-          path: Jarvis/xcodebuild.log
+          path: |
+            Jarvis/xcodebuild.log
+            Jarvis/spm-resolve.log
           if-no-files-found: ignore
