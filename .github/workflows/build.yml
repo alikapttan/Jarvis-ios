@@ -18,7 +18,7 @@ jobs:
         working-directory: Jarvis
         run: |
           npm install
-          npm install llama.rn whisper.rn react-native-fs react-native-tts @notifee/react-native \
+          npm install llama.rn whisper.rn @dr.pogodin/react-native-fs react-native-sherpa-onnx react-native-tts @notifee/react-native \
             @op-engineering/op-sqlite react-native-device-info @fugood/react-native-audio-pcm-stream
 
       - name: Write Jarvis sources
@@ -78,26 +78,28 @@ jobs:
           JARVIS_EOF
           mkdir -p "$(dirname 'src/ai/download.ts')"
           cat > 'src/ai/download.ts' <<'JARVIS_EOF'
-          import RNFS from 'react-native-fs';
+          // Dosya işlemleri için @dr.pogodin/react-native-fs (sherpa-onnx ile uyumlu, tek fs kütüphanesi)
+          const fs = (): any => require('@dr.pogodin/react-native-fs');
 
-          export const pathFor = (file: string) => `${RNFS.DocumentDirectoryPath}/${file}`;
+          export const pathFor = (file: string) => `${fs().DocumentDirectoryPath}/${file}`;
           const mb = (n: number) => Math.round(n / 1048576);
 
           /** onProgress(oran 0-1 veya 0 bilinmiyorsa, indirilen MB) */
           export async function ensureModel(url: string, file: string, onProgress: (p: number, mbDone: number) => void) {
+            const RNFS = fs();
             const dest = pathFor(file);
             if (await RNFS.exists(dest)) {
               const st = await RNFS.stat(dest);
               if (Number(st.size) > 10_000_000) { onProgress(1, mb(Number(st.size))); return dest; }
             }
             const tmp = dest + '.part';
-            await RNFS.unlink(tmp).catch(() => {});
+            try { await RNFS.unlink(tmp); } catch {}
             onProgress(0, 0);
             let total = 0;
             const job = RNFS.downloadFile({
               fromUrl: url, toFile: tmp, progressInterval: 500, progressDivider: 0,
-              begin: r => { total = r.contentLength || 0; },
-              progress: r => {
+              begin: (r: any) => { total = r.contentLength || 0; },
+              progress: (r: any) => {
                 if (r.contentLength > 0) total = r.contentLength;
                 onProgress(total ? r.bytesWritten / total : 0, mb(r.bytesWritten));
               },
@@ -110,7 +112,7 @@ jobs:
               const res = await job.promise;
               if (res.statusCode !== 200) throw new Error(`Indirme hatasi: HTTP ${res.statusCode}`);
             } catch (e) {
-              await RNFS.unlink(tmp).catch(() => {});
+              try { await RNFS.unlink(tmp); } catch {}
               throw e;
             } finally { clearInterval(timer); }
             await RNFS.moveFile(tmp, dest);
@@ -152,11 +154,9 @@ jobs:
           mkdir -p "$(dirname 'src/ai/stt.ts')"
           cat > 'src/ai/stt.ts' <<'JARVIS_EOF'
           import { initWhisper, WhisperContext } from 'whisper.rn';
-          import { RealtimeTranscriber } from 'whisper.rn/src/realtime-transcription';
-          import { AudioPcmStreamAdapter } from 'whisper.rn/src/realtime-transcription/adapters';
 
           let wc: WhisperContext | null = null;
-          let tr: RealtimeTranscriber | null = null;
+          let tr: any = null;
           let last = '';
           let lastEventAt = 0;
           let finalCb: ((t: string) => void) | null = null;
@@ -168,9 +168,17 @@ jobs:
           /** Dinlemeyi başlatır. stopListening() çağrılınca onFinal(son metin) çalışır. */
           export async function startListening(onPartial: (t: string) => void, onFinal: (t: string) => void) {
             if (!wc) throw new Error('STT yüklenmedi');
+            // Modüller burada, hata yakalamalı yüklenir: eksikse uygulama çökmez, ekranda hata görünür.
+            let RT: any, AD: any;
+            try {
+              RT = require('whisper.rn/src/realtime-transcription').RealtimeTranscriber;
+              AD = require('whisper.rn/src/realtime-transcription/adapters').AudioPcmStreamAdapter;
+            } catch (e: any) {
+              throw new Error('Ses modulu yuklenemedi: ' + (e?.message ?? e));
+            }
             last = ''; lastEventAt = 0; finalCb = onFinal;
-            const audioStream = new AudioPcmStreamAdapter();
-            tr = new RealtimeTranscriber(
+            const audioStream = new AD();
+            tr = new RT(
               { whisperContext: wc, audioStream },
               { audioSliceSec: 25, audioMinSec: 0.5, maxSlicesInMemory: 2, promptPreviousSlices: false, transcribeOptions: { language: 'tr' } },
               {
@@ -200,27 +208,135 @@ jobs:
             cb?.(last);
           }
           JARVIS_EOF
+          mkdir -p "$(dirname 'src/ai/piper.ts')"
+          cat > 'src/ai/piper.ts' <<'JARVIS_EOF'
+          import { ensureModel } from './download';
+
+          // Piper Türkçe erkek ses (fettah), sherpa-onnx formatında
+          const URL = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-tr_TR-fettah-medium.tar.bz2';
+          const NAME = 'vits-piper-tr_TR-fettah-medium';
+
+          let tts: any = null;
+          let sampleRate = 22050;
+          let lastErr = '';
+          let runId = 0;
+
+          export const piperReady = () => !!tts;
+          export const piperError = () => lastErr;
+
+          /** Modeli indirir, açar ve motoru başlatır. Her hatada false döner (uygulama çökmez). */
+          export async function loadPiper(onStatus?: (s: string) => void): Promise<boolean> {
+            if (tts) return true;
+            try {
+              const RNFS: any = require('@dr.pogodin/react-native-fs');
+              const { createTTS } = require('react-native-sherpa-onnx/tts');
+              const { listBundledArchives, extractArchive } = require('react-native-sherpa-onnx/extraction');
+              const base = RNFS.DocumentDirectoryPath;
+              const modelsDir = `${base}/models`;
+              const modelDir = `${modelsDir}/${NAME}`;
+              if (!(await RNFS.exists(`${modelDir}/tokens.txt`))) {
+                const archive = await ensureModel(URL, `${NAME}.tar.bz2`, (_p, m) => onStatus?.(`Piper ses modeli indiriliyor: ${m} MB`));
+                onStatus?.('Piper ses modeli açılıyor…');
+                await RNFS.mkdir(modelsDir);
+                const list = await listBundledArchives(base);
+                const a = list.find((x: any) => x.archivePath === archive) ?? list.find((x: any) => String(x.modelId).includes('fettah'));
+                if (!a) throw new Error('arsiv bulunamadi');
+                const r = await extractArchive(a, modelsDir, { force: true, showNotificationsEnabled: false });
+                if (!r?.success) throw new Error(r?.reason ?? 'arsiv acilamadi');
+                try { await RNFS.unlink(archive); } catch {}
+              }
+              onStatus?.('Piper ses motoru başlatılıyor…');
+              tts = await createTTS({ modelPath: { type: 'file', path: modelDir }, modelType: 'vits', numThreads: 2 });
+              sampleRate = (await tts.getSampleRate()) || 22050;
+              lastErr = '';
+              return true;
+            } catch (e: any) {
+              lastErr = String(e?.message ?? e);
+              tts = null;
+              return false;
+            }
+          }
+
+          const clean = (t: string) => t.replace(/[*_#`>~|]/g, ' ').replace(/\s+/g, ' ').trim();
+
+          export async function piperStop() {
+            runId++;
+            try { await tts?.cancelSpeechStream(); } catch {}
+            try { await tts?.stopPcmPlayer(); } catch {}
+          }
+
+          export async function piperSpeak(text: string, onDone?: () => void) {
+            const engine = tts;
+            if (!engine) throw new Error('Piper hazir degil');
+            await piperStop();
+            const id = ++runId;
+            let total = 0;
+            let startAt = 0;
+            await engine.startPcmPlayer(sampleRate, 1);
+            const finish = async () => {
+              if (id !== runId) return;
+              // Oynatıcının tamponundaki sesin bitmesini bekle, sonra kapat
+              const wait = startAt ? Math.max(0, (total / sampleRate) * 1000 - (Date.now() - startAt)) + 400 : 0;
+              await new Promise(r => setTimeout(r, wait));
+              if (id !== runId) return;
+              try { await engine.stopPcmPlayer(); } catch {}
+              onDone?.();
+            };
+            await engine.generateSpeechStream(clean(text), { sid: 0, speed: 1.0 }, {
+              onChunk: (c: any) => {
+                if (id !== runId || !c?.samples?.length) return;
+                if (!startAt) startAt = Date.now();
+                total += c.samples.length;
+                engine.writePcmChunk(c.samples);
+              },
+              onEnd: () => { finish(); },
+              onError: () => { finish(); },
+            });
+          }
+          JARVIS_EOF
           mkdir -p "$(dirname 'src/ai/tts.ts')"
           cat > 'src/ai/tts.ts' <<'JARVIS_EOF'
           import Tts from 'react-native-tts';
+          import { loadPiper, piperReady, piperSpeak, piperStop, piperError } from './piper';
 
           let ready = false;
           async function init() {
             if (ready) return;
             try { Tts.setIgnoreSilentSwitch('ignore'); } catch {}
             try { await Tts.setDefaultLanguage('tr-TR'); } catch {}
+            // En kaliteli (Enhanced/Premium) Türkçe sesi seç, yüklüyse
+            try {
+              const vs: any[] = await Tts.voices();
+              const best = vs
+                .filter(v => String(v.language || '').toLowerCase().startsWith('tr'))
+                .sort((a, b) => (b.quality || 0) - (a.quality || 0))[0];
+              if (best?.id) await Tts.setDefaultVoice(best.id);
+            } catch {}
+            try { await Tts.setDefaultPitch(0.8); } catch {}
             // iOS'ta ikinci parametre (BOOL) zorunlu
             try { await Tts.setDefaultRate(0.5, true); } catch {}
             ready = true;
           }
 
+          /** Piper sesini arka planda hazırlar. Başarısızsa iOS sesi yedek olarak kalır. */
+          export async function initVoice(onStatus: (s: string) => void) {
+            const ok = await loadPiper(onStatus);
+            onStatus(ok ? 'Hazır. Piper sesi aktif.' : 'Piper açılamadı, iOS sesi kullanılacak: ' + piperError());
+          }
+
           export async function speak(text: string, onDone?: () => void) {
+            if (piperReady()) {
+              try { await piperSpeak(text, onDone); return; } catch (e) { console.warn('Piper hata, iOS sesine geciliyor', e); }
+            }
             await init();
             try { await Tts.stop(false); } catch {}
             const sub: any = Tts.addEventListener('tts-finish', () => { try { sub?.remove?.(); } catch {} onDone?.(); });
             Tts.speak(text);
           }
-          export const stopSpeaking = () => { try { Tts.stop(false)?.catch?.(() => {}); } catch {} };
+          export const stopSpeaking = () => {
+            piperStop().catch(() => {});
+            try { Tts.stop(false)?.catch?.(() => {}); } catch {}
+          };
           JARVIS_EOF
           mkdir -p "$(dirname 'src/config.ts')"
           cat > 'src/config.ts' <<'JARVIS_EOF'
@@ -431,7 +547,7 @@ jobs:
           import { ensureModel } from '../ai/download';
           import { loadLLM } from '../ai/llm';
           import { loadSTT, startListening, stopListening } from '../ai/stt';
-          import { speak, stopSpeaking } from '../ai/tts';
+          import { speak, stopSpeaking, initVoice } from '../ai/tts';
           import { respond } from '../ai/agent';
           import { events } from '../tools';
           import { initDb, recentMessages, clearHistory } from '../memory/db';
@@ -462,6 +578,7 @@ jobs:
                   await loadLLM(llmPath, sel.llm.ctx);
                   await loadSTT(sttPath);
                   setReady(true); setState('idle'); setStatus('Hazır. Dinliyorum.');
+                  initVoice(s => setStatus(s));
                 } catch (e: any) { setStatus('Hata: ' + (e?.message ?? e)); }
               })();
             }, []);
@@ -625,11 +742,21 @@ jobs:
       - name: Build (unsigned)
         working-directory: Jarvis/ios
         run: |
+          set -o pipefail
           xcodebuild -workspace Jarvis.xcworkspace -scheme Jarvis \
             -configuration Release -sdk iphoneos \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            | tail -n 200
+            2>&1 | tee ../xcodebuild.log | tail -n 60
+
+      - name: Verify app
+        working-directory: Jarvis/ios
+        run: |
+          APP=build/Build/Products/Release-iphoneos/Jarvis.app
+          du -sh "$APP"
+          ls -la "$APP" | head -40
+          test -f "$APP/Jarvis" || { echo "HATA: uygulama binary dosyasi yok"; exit 1; }
+          test -f "$APP/main.jsbundle" || { echo "HATA: main.jsbundle yok (JS paketlenmemis)"; exit 1; }
 
       - name: Package IPA (fakesign with entitlements)
         working-directory: Jarvis/ios
@@ -650,3 +777,10 @@ jobs:
         with:
           name: Jarvis-ipa
           path: Jarvis/ios/Jarvis.ipa
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: Jarvis/xcodebuild.log
+          if-no-files-found: ignore
