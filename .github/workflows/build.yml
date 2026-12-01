@@ -186,19 +186,20 @@ jobs:
           let ready = false;
           async function init() {
             if (ready) return;
-            Tts.setIgnoreSilentSwitch('ignore');
-            await Tts.setDefaultLanguage('tr-TR').catch(() => {});
-            Tts.setDefaultRate(0.5);
+            try { Tts.setIgnoreSilentSwitch('ignore'); } catch {}
+            try { await Tts.setDefaultLanguage('tr-TR'); } catch {}
+            // iOS'ta ikinci parametre (BOOL) zorunlu
+            try { await Tts.setDefaultRate(0.5, true); } catch {}
             ready = true;
           }
 
           export async function speak(text: string, onDone?: () => void) {
             await init();
-            Tts.stop();
-            const sub = Tts.addEventListener('tts-finish', () => { sub.remove(); onDone?.(); });
+            try { await Tts.stop(false); } catch {}
+            const sub: any = Tts.addEventListener('tts-finish', () => { try { sub?.remove?.(); } catch {} onDone?.(); });
             Tts.speak(text);
           }
-          export const stopSpeaking = () => Tts.stop();
+          export const stopSpeaking = () => { try { Tts.stop(false)?.catch?.(() => {}); } catch {} };
           JARVIS_EOF
           mkdir -p "$(dirname 'src/config.ts')"
           cat > 'src/config.ts' <<'JARVIS_EOF'
