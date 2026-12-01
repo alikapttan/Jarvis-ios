@@ -18,8 +18,8 @@ jobs:
         working-directory: Jarvis
         run: |
           npm install
-          npm install llama.rn whisper.rn @dr.pogodin/react-native-fs react-native-sherpa-onnx react-native-tts @notifee/react-native \
-            @op-engineering/op-sqlite react-native-device-info @fugood/react-native-audio-pcm-stream
+          npm install llama.rn whisper.rn @dr.pogodin/react-native-fs react-native-sherpa-onnx react-native-tts @notifee/react-native \\
+            @op-engineering/op-sqlite react-native-device-info @fugood/react-native-audio-pcm-stream react-native-document-picker
 
       - name: Write Jarvis sources
         working-directory: Jarvis
@@ -49,10 +49,10 @@ jobs:
           async function maybeSummarize() {
             if ((await messageCount()) < 40) return;
             const old = await oldestMessages(28);
-            const transcript = old.map((m: any) => `${m.role === 'user' ? 'Kullanıcı' : 'JARVIS'}: ${m.content}`).join('\n');
+            const transcript = old.map((m: any) => `${m.role === 'user' ? 'KullanÄ±cÄ±' : 'JARVIS'}: ${m.content}`).join('\n');
             const summary = await chat(
               [
-                { role: 'system', content: 'Aşağıdaki konuşmayı Türkçe, 4 cümlede özetle. Kullanıcı hakkında kalıcı bilgileri (isim, tercihler) koru.' },
+                { role: 'system', content: 'AÅaÄÄ±daki konuÅmayÄ± TÃ¼rkÃ§e, 4 cÃ¼mlede Ã¶zetle. KullanÄ±cÄ± hakkÄ±nda kalÄ±cÄ± bilgileri (isim, tercihler) koru.' },
                 { role: 'user', content: transcript },
               ],
               undefined, 200,
@@ -67,7 +67,7 @@ jobs:
             if (cmd) { await addMessage('assistant', cmd); return cmd; }
 
             const sums = await allSummaries();
-            const sys = SYSTEM_PROMPT + (sums.length ? '\nGeçmiş konuşma özeti: ' + sums.slice(-3).join(' ') : '');
+            const sys = SYSTEM_PROMPT + (sums.length ? '\nGeÃ§miÅ konuÅma Ã¶zeti: ' + sums.slice(-3).join(' ') : '');
             const hist = await recentMessages(KEEP);
             const messages: Msg[] = [{ role: 'system', content: sys }, ...hist];
             const reply = await chat(messages, onToken);
@@ -78,7 +78,7 @@ jobs:
           JARVIS_EOF
           mkdir -p "$(dirname 'src/ai/download.ts')"
           cat > 'src/ai/download.ts' <<'JARVIS_EOF'
-          // Dosya işlemleri için @dr.pogodin/react-native-fs (sherpa-onnx ile uyumlu, tek fs kütüphanesi)
+          // Dosya iÅlemleri iÃ§in @dr.pogodin/react-native-fs (sherpa-onnx ile uyumlu, tek fs kÃ¼tÃ¼phanesi)
           const fs = (): any => require('@dr.pogodin/react-native-fs');
 
           export const pathFor = (file: string) => `${fs().DocumentDirectoryPath}/${file}`;
@@ -104,7 +104,7 @@ jobs:
                 onProgress(total ? r.bytesWritten / total : 0, mb(r.bytesWritten));
               },
             });
-            // Yedek sayaç: callback gelmese bile dosya boyutundan ilerlemeyi gösterir
+            // Yedek sayaÃ§: callback gelmese bile dosya boyutundan ilerlemeyi gÃ¶sterir
             const timer = setInterval(async () => {
               try { const st = await RNFS.stat(tmp); onProgress(total ? Number(st.size) / total : 0, mb(Number(st.size))); } catch {}
             }, 1000);
@@ -131,7 +131,7 @@ jobs:
           }
 
           export async function chat(messages: Msg[], onToken?: (t: string) => void, maxTokens = 320) {
-            if (!ctx) throw new Error('Model yüklenmedi');
+            if (!ctx) throw new Error('Model yÃ¼klenmedi');
             const r = await ctx.completion(
               { messages, n_predict: maxTokens, temperature: 0.4, top_p: 0.9, top_k: 40, penalty_repeat: 1.1, stop: ['<|im_end|>', '</s>'] },
               d => onToken?.(d.token),
@@ -146,7 +146,7 @@ jobs:
 
           export async function selectModels() {
             const gb = (await DeviceInfo.getTotalMemory()) / 1024 ** 3;
-            // 8 GB (iPhone 15 Pro/Pro Max): 3B + whisper small. Altı: 1.5B + whisper base.
+            // 8 GB (iPhone 15 Pro/Pro Max): 3B + whisper small. AltÄ±: 1.5B + whisper base.
             const big = gb >= 7;
             return { ramGb: gb, llm: big ? LLM_LARGE : LLM_SMALL, stt: big ? STT_SMALL : STT_BASE };
           }
@@ -165,7 +165,7 @@ jobs:
             wc = await initWhisper({ filePath: modelPath });
           }
 
-          // Önce belgelenen yol, olmazsa eski /src yolu. Her require try içinde (Metro için isteğe bağlı).
+          // Ãnce belgelenen yol, olmazsa eski /src yolu. Her require try iÃ§inde (Metro iÃ§in isteÄe baÄlÄ±).
           function loadRealtime(): { RT: any; AD: any } {
             let RT: any, AD: any;
             let err1 = '', err2 = '';
@@ -183,9 +183,9 @@ jobs:
             return { RT, AD };
           }
 
-          /** Dinlemeyi başlatır. stopListening() çağrılınca onFinal(son metin) çalışır. */
+          /** Dinlemeyi baÅlatÄ±r. stopListening() Ã§aÄrÄ±lÄ±nca onFinal(son metin) Ã§alÄ±ÅÄ±r. */
           export async function startListening(onPartial: (t: string) => void, onFinal: (t: string) => void) {
-            if (!wc) throw new Error('STT yüklenmedi');
+            if (!wc) throw new Error('STT yÃ¼klenmedi');
             const { RT, AD } = loadRealtime();
             last = ''; lastEventAt = 0; finalCb = onFinal;
             const audioStream = new AD();
@@ -210,7 +210,7 @@ jobs:
             tr = null;
             const t0 = Date.now();
             try { await t.stop(); } catch {}
-            // Son dilimin çevrilmesini bekle (en fazla 6 sn)
+            // Son dilimin Ã§evrilmesini bekle (en fazla 6 sn)
             while (Date.now() - t0 < 6000 && !(lastEventAt >= t0 && Date.now() - t0 > 800)) {
               await new Promise(r => setTimeout(r, 200));
             }
@@ -223,7 +223,7 @@ jobs:
           cat > 'src/ai/piper.ts' <<'JARVIS_EOF'
           import { ensureModel } from './download';
 
-          // Piper Türkçe erkek ses (fettah), sherpa-onnx formatında
+          // Piper TÃ¼rkÃ§e erkek ses (fettah), sherpa-onnx formatÄ±nda
           const URL = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-tr_TR-fettah-medium.tar.bz2';
           const NAME = 'vits-piper-tr_TR-fettah-medium';
 
@@ -236,12 +236,12 @@ jobs:
           export const piperError = () => lastErr;
           const msg = (e: any) => String(e?.message ?? e);
 
-          /** Modeli indirir, açar ve motoru başlatır. Her hatada false döner (uygulama çökmez). */
+          /** Modeli indirir, aÃ§ar ve motoru baÅlatÄ±r. Her hatada false dÃ¶ner (uygulama Ã§Ã¶kmez). */
           export async function loadPiper(onStatus?: (s: string) => void): Promise<boolean> {
             if (tts) return true;
             try {
               const RNFS: any = require('@dr.pogodin/react-native-fs');
-              // Akışlı motor: generateSpeechStream + yerel PCM oynatıcı (startPcmPlayer/writePcmChunk) burada
+              // AkÄ±ÅlÄ± motor: generateSpeechStream + yerel PCM oynatÄ±cÄ± (startPcmPlayer/writePcmChunk) burada
               const { createStreamingTTS } = require('react-native-sherpa-onnx/tts');
               const { listBundledArchives, extractArchive } = require('react-native-sherpa-onnx/extraction');
               const base = RNFS.DocumentDirectoryPath;
@@ -249,7 +249,7 @@ jobs:
               const modelDir = `${modelsDir}/${NAME}`;
               if (!(await RNFS.exists(`${modelDir}/tokens.txt`))) {
                 const archive = await ensureModel(URL, `${NAME}.tar.bz2`, (_p, m) => onStatus?.(`Piper ses modeli indiriliyor: ${m} MB`));
-                onStatus?.('Piper ses modeli açılıyor…');
+                onStatus?.('Piper ses modeli aÃ§Ä±lÄ±yorâ¦');
                 await RNFS.mkdir(modelsDir);
                 const list = await listBundledArchives(base);
                 const a = list.find((x: any) => x.archivePath === archive) ?? list.find((x: any) => String(x.modelId).includes('fettah'));
@@ -258,7 +258,7 @@ jobs:
                 if (!r?.success) throw new Error(r?.reason ?? 'arsiv acilamadi');
                 try { await RNFS.unlink(archive); } catch {}
               }
-              onStatus?.('Piper ses motoru başlatılıyor…');
+              onStatus?.('Piper ses motoru baÅlatÄ±lÄ±yorâ¦');
               tts = await createStreamingTTS({ modelPath: { type: 'file', path: modelDir }, modelType: 'vits', numThreads: 2 });
               sampleRate = (await tts.getSampleRate()) || 22050;
               lastErr = '';
@@ -278,7 +278,7 @@ jobs:
             try { await tts?.stopPcmPlayer(); } catch {}
           }
 
-          /** Başarısızsa hatayı fırlatır (çağıran iOS sesine geçer ve hatayı gösterir). */
+          /** BaÅarÄ±sÄ±zsa hatayÄ± fÄ±rlatÄ±r (Ã§aÄÄ±ran iOS sesine geÃ§er ve hatayÄ± gÃ¶sterir). */
           export async function piperSpeak(text: string, onDone?: () => void) {
             const engine = tts;
             if (!engine) throw new Error('Piper hazir degil');
@@ -296,7 +296,7 @@ jobs:
 
             const finish = async () => {
               if (id !== runId) return;
-              // Oynatıcının tamponundaki sesin bitmesini bekle, sonra kapat
+              // OynatÄ±cÄ±nÄ±n tamponundaki sesin bitmesini bekle, sonra kapat
               const wait = startAt ? Math.max(0, (total / sampleRate) * 1000 - (Date.now() - startAt)) + 400 : 0;
               await new Promise(r => setTimeout(r, wait));
               if (id !== runId) return;
@@ -321,7 +321,7 @@ jobs:
               streamErr = msg(e);
             }
 
-            // Yedek yol: tüm sesi önce üret, sonra parça parça çal
+            // Yedek yol: tÃ¼m sesi Ã¶nce Ã¼ret, sonra parÃ§a parÃ§a Ã§al
             if (typeof engine.generateSpeech !== 'function') {
               try { await engine.stopPcmPlayer(); } catch {}
               throw new Error('akis: ' + streamErr);
@@ -344,55 +344,23 @@ jobs:
           JARVIS_EOF
           mkdir -p "$(dirname 'src/ai/tts.ts')"
           cat > 'src/ai/tts.ts' <<'JARVIS_EOF'
-          import Tts from 'react-native-tts';
           import { loadPiper, piperReady, piperSpeak, piperStop, piperError } from './piper';
 
-          let ready = false;
-          async function init() {
-            if (ready) return;
-            try { Tts.setIgnoreSilentSwitch('ignore'); } catch {}
-            try { await Tts.setDefaultLanguage('tr-TR'); } catch {}
-            // En kaliteli (Enhanced/Premium) Türkçe sesi seç, yüklüyse
-            try {
-              const vs: any[] = await Tts.voices();
-              const best = vs
-                .filter(v => String(v.language || '').toLowerCase().startsWith('tr'))
-                .sort((a, b) => (b.quality || 0) - (a.quality || 0))[0];
-              if (best?.id) await Tts.setDefaultVoice(best.id);
-            } catch {}
-            try { await Tts.setDefaultPitch(0.8); } catch {}
-            // iOS'ta ikinci parametre (BOOL) zorunlu
-            try { await Tts.setDefaultRate(0.5, true); } catch {}
-            ready = true;
-          }
-
-          /** Piper sesini arka planda hazırlar. Başarısızsa iOS sesi yedek olarak kalır. */
+          /** Jarvis iÃ§in yalnÄ±zca erkek Piper/Fettah sesi kullanÄ±lÄ±r; kadÄ±n iOS sesine dÃ¼ÅÃ¼lmez. */
           export async function initVoice(onStatus: (s: string) => void) {
             const ok = await loadPiper(onStatus);
-            onStatus(ok ? 'Hazır. Piper sesi aktif.' : 'Piper açılamadı, iOS sesi kullanılacak: ' + piperError());
+            onStatus(ok ? 'Jarvis erkek sesi hazÄ±r.' : 'Erkek ses modeli yÃ¼klenemedi: ' + piperError());
           }
 
           export async function speak(text: string, onDone?: () => void, onInfo?: (s: string) => void) {
-            let note = '';
-            if (piperReady()) {
-              try { await piperSpeak(text, onDone); return; }
-              catch (e: any) { note = 'Piper ses hatası: ' + String(e?.message ?? e); }
-            } else {
-              note = 'Piper hazır değil' + (piperError() ? ': ' + piperError() : ' (henüz yükleniyor)');
+            if (!piperReady()) {
+              onInfo?.('Jarvis erkek sesi henÃ¼z hazÄ±r deÄil. UygulamayÄ± yeniden aÃ§Ä±p modelin yÃ¼klenmesini bekle.');
+              throw new Error('Jarvis erkek sesi hazÄ±r deÄil: ' + piperError());
             }
-            await init();
-            try { await Tts.stop(false); } catch {}
-            const sub: any = Tts.addEventListener('tts-finish', () => {
-              try { sub?.remove?.(); } catch {}
-              onDone?.();
-              if (note) onInfo?.(note + ' — iOS sesi kullanıldı');
-            });
-            Tts.speak(text);
+            await piperSpeak(text, onDone);
           }
-          export const stopSpeaking = () => {
-            piperStop().catch(() => {});
-            try { Tts.stop(false)?.catch?.(() => {}); } catch {}
-          };
+
+          export const stopSpeaking = () => { piperStop().catch(() => {}); };
           JARVIS_EOF
           mkdir -p "$(dirname 'src/config.ts')"
           cat > 'src/config.ts' <<'JARVIS_EOF'
@@ -420,8 +388,8 @@ jobs:
             file: 'ggml-small.bin',
           };
           export const SYSTEM_PROMPT =
-            'Sen JARVIS adında, kullanıcının telefonunda çalışan kişisel bir yapay zekâ asistansın. ' +
-            'Her zaman yalnızca Türkçe yaz; Çince, İngilizce veya başka bir dilde karakter kullanma. Yanıtların kısa (en fazla 3 cümle), samimi ve net olsun. Bilmediğin şeyi uydurma.';
+            'Sen JARVIS adÄ±nda, kullanÄ±cÄ±nÄ±n telefonunda Ã§alÄ±Åan kiÅisel bir yapay zekÃ¢ asistansÄ±n. ' +
+            'Her zaman yalnÄ±zca TÃ¼rkÃ§e yaz; Ãince, Ä°ngilizce veya baÅka bir dilde karakter kullanma. YanÄ±tlarÄ±n kÄ±sa (en fazla 3 cÃ¼mle), samimi ve net olsun. BilmediÄin Åeyi uydurma.';
           JARVIS_EOF
           mkdir -p "$(dirname 'src/memory/db.ts')"
           cat > 'src/memory/db.ts' <<'JARVIS_EOF'
@@ -491,39 +459,39 @@ jobs:
             return true;
           }
 
-          /** Komutsa yanıt metnini döner, değilse null (sohbete devam edilir). */
+          /** Komutsa yanÄ±t metnini dÃ¶ner, deÄilse null (sohbete devam edilir). */
           export async function tryCommand(text: string): Promise<string | null> {
             const it = parseIntent(text);
             if (!it) return null;
             switch (it.type) {
               case 'alarm':
-                return (await schedule('⏰ Alarm', 'Alarm zamanı geldi', it.when))
-                  ? `Alarm ${fmt(it.when)} için kuruldu. (iOS kısıtı: bildirimle çalar.)`
+                return (await schedule('â° Alarm', 'Alarm zamanÄ± geldi', it.when))
+                  ? `Alarm ${fmt(it.when)} iÃ§in kuruldu. (iOS kÄ±sÄ±tÄ±: bildirimle Ã§alar.)`
                   : 'Bildirim izni vermen gerekiyor. Ayarlar > JARVIS > Bildirimler.';
               case 'reminder':
-                return (await schedule('🔔 Hatırlatıcı', it.text, it.when))
-                  ? `Tamam, ${fmt(it.when)} zamanında "${it.text}" diye hatırlatacağım.`
+                return (await schedule('ð HatÄ±rlatÄ±cÄ±', it.text, it.when))
+                  ? `Tamam, ${fmt(it.when)} zamanÄ±nda "${it.text}" diye hatÄ±rlatacaÄÄ±m.`
                   : 'Bildirim izni vermen gerekiyor.';
               case 'note':
                 await addNote(it.text);
-                return `Not alındı: "${it.text}"`;
+                return `Not alÄ±ndÄ±: "${it.text}"`;
               case 'listNotes': {
                 const n = await listNotes();
-                return n.length ? 'Son notların: ' + n.map((x, i) => `${i + 1}) ${x}`).join(' ') : 'Henüz notun yok.';
+                return n.length ? 'Son notlarÄ±n: ' + n.map((x, i) => `${i + 1}) ${x}`).join(' ') : 'HenÃ¼z notun yok.';
               }
               case 'clearHistory':
                 await clearHistory();
                 events.onClear?.();
-                return 'Konuşma geçmişi silindi.';
+                return 'KonuÅma geÃ§miÅi silindi.';
               case 'openApp':
-                try { await Linking.openURL(it.url); return `${it.app} açılıyor.`; }
-                catch { return `${it.app} uygulamasını açamadım.`; }
+                try { await Linking.openURL(it.url); return `${it.app} aÃ§Ä±lÄ±yor.`; }
+                catch { return `${it.app} uygulamasÄ±nÄ± aÃ§amadÄ±m.`; }
             }
           }
           JARVIS_EOF
           mkdir -p "$(dirname 'src/tools/intent.ts')"
           cat > 'src/tools/intent.ts' <<'JARVIS_EOF'
-          // Türkçe komutları kural tabanlı çözer (küçük modellerden daha güvenilir).
+          // TÃ¼rkÃ§e komutlarÄ± kural tabanlÄ± Ã§Ã¶zer (kÃ¼Ã§Ã¼k modellerden daha gÃ¼venilir).
           export type Intent =
             | { type: 'alarm'; when: Date; label: string }
             | { type: 'reminder'; when: Date; text: string }
@@ -536,21 +504,21 @@ jobs:
           const APPS: Record<string, string> = {
             whatsapp: 'whatsapp://', harita: 'maps://', haritalar: 'maps://', mail: 'mailto:', 'e-posta': 'mailto:',
             mesajlar: 'sms:', telefon: 'tel:', ayarlar: 'app-settings:', youtube: 'youtube://', instagram: 'instagram://',
-            spotify: 'spotify://', safari: 'https://', telegram: 'tg://', twitter: 'twitter://', fotoğraflar: 'photos-redirect://',
-            müzik: 'music://', notlar: 'mobilenotes://', takvim: 'calshow://',
+            spotify: 'spotify://', safari: 'https://', telegram: 'tg://', twitter: 'twitter://', fotoÄraflar: 'photos-redirect://',
+            mÃ¼zik: 'music://', notlar: 'mobilenotes://', takvim: 'calshow://',
           };
 
           const lower = (s: string) => s.toLocaleLowerCase('tr-TR').trim();
 
           export function parseWhen(t: string, now = new Date()): { when: Date; matched: string } | null {
-            const rel = t.match(/(\d+)\s*(saniye|dakika|dk|saat)\s*(?:sonra|içinde)/);
+            const rel = t.match(/(\d+)\s*(saniye|dakika|dk|saat)\s*(?:sonra|iÃ§inde)/);
             if (rel) {
               const n = parseInt(rel[1], 10);
               const unit = rel[2];
               const ms = unit === 'saniye' ? n * 1000 : unit === 'saat' ? n * 3600_000 : n * 60_000;
               return { when: new Date(now.getTime() + ms), matched: rel[0] };
             }
-            const clock = t.match(/(yarın\s+)?saat\s*(\d{1,2})(?:[:.\s](\d{2}))?(?:'?\s*(?:de|da|te|ta))?/);
+            const clock = t.match(/(yarÄ±n\s+)?saat\s*(\d{1,2})(?:[:.\s](\d{2}))?(?:'?\s*(?:de|da|te|ta))?/);
             if (clock) {
               const d = new Date(now);
               d.setHours(parseInt(clock[2], 10), clock[3] ? parseInt(clock[3], 10) : 0, 0, 0);
@@ -564,9 +532,9 @@ jobs:
           export function parseIntent(raw: string): Intent {
             const t = lower(raw);
 
-            if (/(geçmiş|sohbet|konuşma).*(sil|temizle)|(sil|temizle).*(geçmiş|sohbet|konuşma)/.test(t)) return { type: 'clearHistory' };
+            if (/(geÃ§miÅ|sohbet|konuÅma).*(sil|temizle)|(sil|temizle).*(geÃ§miÅ|sohbet|konuÅma)/.test(t)) return { type: 'clearHistory' };
 
-            if (/notlar(ım|ımı)?\s*(neler|göster|oku|listele)|notlarımı/.test(t)) return { type: 'listNotes' };
+            if (/notlar(Ä±m|Ä±mÄ±)?\s*(neler|gÃ¶ster|oku|listele)|notlarÄ±mÄ±/.test(t)) return { type: 'listNotes' };
 
             const note = t.match(/(?:not\s*(?:al|et|yaz)|not defterine yaz)[:,]?\s*(.*)/) || t.match(/(.*)\s+diye\s+not\s*(?:al|et|yaz)/);
             if (note && note[1]?.trim()) return { type: 'note', text: note[1].trim() };
@@ -576,17 +544,17 @@ jobs:
               if (w) return { type: 'alarm', when: w.when, label: 'Alarm' };
             }
 
-            if (/hatırlat/.test(t)) {
+            if (/hatÄ±rlat/.test(t)) {
               const w = parseWhen(t);
               if (w) {
-                const text = t.replace(w.matched, '').replace(/\b(bana|beni|lütfen|hatırlat|hatırlatır mısın)\b/g, '').replace(/\s+/g, ' ').trim();
-                return { type: 'reminder', when: w.when, text: text || 'Hatırlatıcı' };
+                const text = t.replace(w.matched, '').replace(/\b(bana|beni|lÃ¼tfen|hatÄ±rlat|hatÄ±rlatÄ±r mÄ±sÄ±n)\b/g, '').replace(/\s+/g, ' ').trim();
+                return { type: 'reminder', when: w.when, text: text || 'HatÄ±rlatÄ±cÄ±' };
               }
             }
 
-            const open = t.match(/^(.+?)\s*(?:'?\s*(?:u|ı|i|ü|yu|yi|yı|yü))?\s+(?:aç|başlat|çalıştır)\b/);
+            const open = t.match(/^(.+?)\s*(?:'?\s*(?:u|Ä±|i|Ã¼|yu|yi|yÄ±|yÃ¼))?\s+(?:aÃ§|baÅlat|Ã§alÄ±ÅtÄ±r)\b/);
             if (open) {
-              const name = open[1].replace(/\b(jarvis|lütfen|bana)\b/g, '').trim();
+              const name = open[1].replace(/\b(jarvis|lÃ¼tfen|bana)\b/g, '').trim();
               for (const key of Object.keys(APPS)) {
                 if (name.includes(key)) return { type: 'openApp', app: key, url: APPS[key] };
               }
@@ -598,6 +566,8 @@ jobs:
           cat > 'src/ui/MainScreen.tsx' <<'JARVIS_EOF'
           import React, { useCallback, useEffect, useRef, useState } from 'react';
           import { Alert, FlatList, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, StyleSheet, Text, TextInput, View } from 'react-native';
+          import DocumentPicker from 'react-native-document-picker';
+          import RNFS from '@dr.pogodin/react-native-fs';
           import Orb, { OrbState } from './Orb';
           import { selectModels } from '../ai/modelSelector';
           import { ensureModel } from '../ai/download';
@@ -614,7 +584,7 @@ jobs:
 
           export default function MainScreen() {
             const [state, setState] = useState<OrbState>('loading');
-            const [status, setStatus] = useState('Başlatılıyor…');
+            const [status, setStatus] = useState('BaÅlatÄ±lÄ±yorâ¦');
             const [rows, setRows] = useState<Row[]>([]);
             const [input, setInput] = useState('');
             const [ready, setReady] = useState(false);
@@ -627,13 +597,13 @@ jobs:
                   const hist = await recentMessages(30);
                   setRows(hist.map(m => ({ id: nid(), role: m.role, text: m.content })));
                   const sel = await selectModels();
-                  setStatus(`${sel.ramGb.toFixed(1)} GB RAM → ${sel.llm.name} + ${sel.stt.name}`);
+                  setStatus(`${sel.ramGb.toFixed(1)} GB RAM â ${sel.llm.name} + ${sel.stt.name}`);
                   const llmPath = await ensureModel(sel.llm.url, sel.llm.file, (p, m) => setStatus(`${sel.llm.name} indiriliyor: ${m} MB${p > 0 ? ` (%${Math.round(p * 100)})` : ''}`));
                   const sttPath = await ensureModel(sel.stt.url, sel.stt.file, (p, m) => setStatus(`${sel.stt.name} indiriliyor: ${m} MB${p > 0 ? ` (%${Math.round(p * 100)})` : ''}`));
-                  setStatus('Modeller belleğe yükleniyor…');
+                  setStatus('Modeller belleÄe yÃ¼kleniyorâ¦');
                   await loadLLM(llmPath, sel.llm.ctx);
                   await loadSTT(sttPath);
-                  setReady(true); setState('idle'); setStatus('Hazır. Dinliyorum.');
+                  setReady(true); setState('idle'); setStatus('HazÄ±r. Dinliyorum.');
                   initVoice(s => setStatus(s));
                 } catch (e: any) { setStatus('Hata: ' + (e?.message ?? e)); }
               })();
@@ -644,49 +614,64 @@ jobs:
             const send = useCallback(async (text: string) => {
               const t = text.trim();
               if (!t) return;
-              if (!ready) { setStatus('Modeller henüz hazır değil, bekle.'); return; }
+              if (!ready) { setStatus('Modeller henÃ¼z hazÄ±r deÄil, bekle.'); return; }
               setInput('');
               try { stopSpeaking(); } catch {}
               const aId = nid();
               setRows(r => [...r, { id: nid(), role: 'user', text: t }, { id: aId, role: 'assistant', text: '' }]);
-              setState('thinking'); setStatus('Düşünüyorum…');
+              setState('thinking'); setStatus('DÃ¼ÅÃ¼nÃ¼yorumâ¦');
               try {
                 const reply = await respond(t, tok => setRows(r => r.map(x => (x.id === aId ? { ...x, text: x.text + tok } : x))));
                 setRows(r => (r.some(x => x.id === aId) ? r.map(x => (x.id === aId ? { ...x, text: reply } : x)) : [...r, { id: aId, role: 'assistant', text: reply }]));
-                setState('speaking'); setStatus('Konuşuyorum…');
-                try { await speak(reply, () => { setState('idle'); setStatus('Hazır.'); }, s => setStatus(s)); }
-                catch (e: any) { setState('idle'); setStatus('Ses hatası: ' + (e?.message ?? e)); }
+                setState('speaking'); setStatus('KonuÅuyorumâ¦');
+                try { await speak(reply, () => { setState('idle'); setStatus('HazÄ±r.'); }, s => setStatus(s)); }
+                catch (e: any) { setState('idle'); setStatus('Ses hatasÄ±: ' + (e?.message ?? e)); }
               } catch (e: any) { setState('idle'); setStatus('Hata: ' + (e?.message ?? e)); }
             }, [ready]);
 
+            const pickFile = useCallback(async () => {
+              try {
+                const file = await DocumentPicker.pickSingle({ type: [DocumentPicker.types.plainText, DocumentPicker.types.csv, DocumentPicker.types.json] });
+                if (!file) return;
+                const uri = file.fileCopyUri || file.uri;
+                const content = await RNFS.readFile(uri, 'utf8');
+                if (!content.trim()) { setStatus('SeÃ§ilen dosya boÅ.'); return; }
+                const clipped = content.length > 24000 ? content.slice(0, 24000) + '\n[Dosya iÃ§eriÄi 24.000 karakterle sÄ±nÄ±rlandÄ±.]' : content;
+                await send(`Dosya: ${file.name || 'seÃ§ilen dosya'}\nÄ°Ã§eriÄini incele ve Ã¶zetle:\n${clipped}`);
+              } catch (e: any) {
+                if (DocumentPicker.isCancel(e)) return;
+                setStatus('Dosya aÃ§Ä±lamadÄ±: ' + (e?.message ?? e));
+              }
+            }, [send]);
+
             const clearChat = () => {
-              Alert.alert('Sohbeti sil', 'Tüm konuşma geçmişi ve özetler silinsin mi? (Notların kalır)', [
-                { text: 'Vazgeç', style: 'cancel' },
+              Alert.alert('Sohbeti sil', 'TÃ¼m konuÅma geÃ§miÅi ve Ã¶zetler silinsin mi? (NotlarÄ±n kalÄ±r)', [
+                { text: 'VazgeÃ§', style: 'cancel' },
                 {
                   text: 'Sil', style: 'destructive',
                   onPress: async () => {
                     stopSpeaking();
-                    try { await clearHistory(); setRows([]); setState('idle'); setStatus('Geçmiş silindi.'); }
-                    catch (e: any) { setStatus('Silme hatası: ' + (e?.message ?? e)); }
+                    try { await clearHistory(); setRows([]); setState('idle'); setStatus('GeÃ§miÅ silindi.'); }
+                    catch (e: any) { setStatus('Silme hatasÄ±: ' + (e?.message ?? e)); }
                   },
                 },
               ]);
             };
 
             const toggleMic = useCallback(async () => {
-              if (state === 'listening') { setState('thinking'); setStatus('Çevriliyor…'); stopListening(); return; }
+              if (state === 'listening') { setState('thinking'); setStatus('Ãevriliyorâ¦'); stopListening(); return; }
               if (!ready) return;
               stopSpeaking();
-              setState('listening'); setStatus('Dinliyorum… (bitirmek için tekrar dokun)');
+              setState('listening'); setStatus('Dinliyorumâ¦ (bitirmek iÃ§in tekrar dokun)');
               try {
-                await startListening(p => setInput(p), final => { setState('idle'); if (final) send(final); else setStatus('Ses algılanmadı.'); });
-              } catch (e: any) { setState('idle'); setStatus('Mikrofon hatası: ' + (e?.message ?? e)); }
+                await startListening(p => setInput(p), final => { setState('idle'); if (final) send(final); else setStatus('Ses algÄ±lanmadÄ±.'); });
+              } catch (e: any) { setState('idle'); setStatus('Mikrofon hatasÄ±: ' + (e?.message ?? e)); }
             }, [state, ready, send]);
 
             return (
               <SafeAreaView style={s.root}>
                 <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-                  <View style={s.header}><Text style={s.title}>J.A.R.V.I.S</Text><Pressable style={s.trash} onPress={clearChat}><Text style={{ fontSize: 18 }}>🗑</Text></Pressable></View>
+                  <View style={s.header}><Text style={s.title}>J.A.R.V.I.S</Text><Pressable style={s.trash} onPress={clearChat}><Text style={{ fontSize: 18 }}>ð</Text></Pressable></View>
                   <Orb state={state} />
                   <Text style={s.status}>{status}</Text>
                   <FlatList
@@ -694,16 +679,17 @@ jobs:
                     onContentSizeChange={() => listRef.current?.scrollToEnd({ animated: true })}
                     renderItem={({ item }) => (
                       <View style={[s.bubble, item.role === 'user' ? s.user : s.ai]}>
-                        <Text style={s.txt}>{item.text || '…'}</Text>
+                        <Text style={s.txt}>{item.text || 'â¦'}</Text>
                       </View>
                     )}
                   />
                   <View style={s.bar}>
-                    <TextInput style={s.input} value={input} onChangeText={setInput} placeholder="Yaz veya konuş…" placeholderTextColor="#557"
+                    <Pressable style={s.file} onPress={pickFile} accessibilityLabel="Dosya seÃ§"><Text style={{ fontSize: 20, color: '#00e5ff' }}>ï¼</Text></Pressable>
+                    <TextInput style={s.input} value={input} onChangeText={setInput} placeholder="Yaz veya konuÅâ¦" placeholderTextColor="#557"
                       onSubmitEditing={() => send(input)} returnKeyType="send" editable={ready} />
-                    <Pressable style={s.send} onPress={() => send(input)}><Text style={{ fontSize: 20, color: '#00e5ff' }}>➤</Text></Pressable>
+                    <Pressable style={s.send} onPress={() => send(input)}><Text style={{ fontSize: 20, color: '#00e5ff' }}>â¤</Text></Pressable>
                     <Pressable style={[s.mic, state === 'listening' && s.micOn]} onPress={toggleMic}>
-                      <Text style={{ fontSize: 22 }}>{state === 'listening' ? '■' : '🎙'}</Text>
+                      <Text style={{ fontSize: 22 }}>{state === 'listening' ? 'â ' : 'ð'}</Text>
                     </Pressable>
                   </View>
                 </KeyboardAvoidingView>
@@ -721,6 +707,7 @@ jobs:
             ai: { alignSelf: 'flex-start', backgroundColor: '#12182a', borderWidth: 1, borderColor: '#1c2b4a' },
             txt: { color: '#e6f7ff', fontSize: 15 },
             bar: { flexDirection: 'row', padding: 10, gap: 8, alignItems: 'center' },
+            file: { width: 40, height: 44, borderRadius: 22, backgroundColor: '#0d1424', borderWidth: 1, borderColor: '#00e5ff', alignItems: 'center', justifyContent: 'center' },
             input: { flex: 1, backgroundColor: '#0d1424', color: '#e6f7ff', borderRadius: 22, paddingHorizontal: 16, height: 44, borderWidth: 1, borderColor: '#1c2b4a' },
             mic: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#0d1424', borderWidth: 1, borderColor: '#00e5ff', alignItems: 'center', justifyContent: 'center' },
             micOn: { backgroundColor: '#00ff9d' },
