@@ -19,7 +19,7 @@ jobs:
         run: |
           npm install
           npm install llama.rn whisper.rn react-native-fs react-native-tts @notifee/react-native \
-            @op-engineering/op-sqlite react-native-device-info
+            @op-engineering/op-sqlite react-native-device-info @fugood/react-native-audio-pcm-stream
 
       - name: Write Jarvis sources
         working-directory: Jarvis
@@ -131,7 +131,7 @@ jobs:
           export async function chat(messages: Msg[], onToken?: (t: string) => void, maxTokens = 320) {
             if (!ctx) throw new Error('Model yüklenmedi');
             const r = await ctx.completion(
-              { messages, n_predict: maxTokens, temperature: 0.6, top_p: 0.9, stop: ['<|im_end|>', '</s>'] },
+              { messages, n_predict: maxTokens, temperature: 0.4, top_p: 0.9, top_k: 40, penalty_repeat: 1.1, stop: ['<|im_end|>', '</s>'] },
               d => onToken?.(d.token),
             );
             return r.text.trim();
@@ -152,32 +152,53 @@ jobs:
           mkdir -p "$(dirname 'src/ai/stt.ts')"
           cat > 'src/ai/stt.ts' <<'JARVIS_EOF'
           import { initWhisper, WhisperContext } from 'whisper.rn';
+          import { RealtimeTranscriber } from 'whisper.rn/src/realtime-transcription';
+          import { AudioPcmStreamAdapter } from 'whisper.rn/src/realtime-transcription/adapters';
 
           let wc: WhisperContext | null = null;
-          let stopFn: (() => void) | null = null;
+          let tr: RealtimeTranscriber | null = null;
+          let last = '';
+          let lastEventAt = 0;
+          let finalCb: ((t: string) => void) | null = null;
 
           export async function loadSTT(modelPath: string) {
             wc = await initWhisper({ filePath: modelPath });
           }
 
-          /** Dinlemeyi başlatır. Durdurulunca/bitince onFinal(son metin) çağrılır. */
+          /** Dinlemeyi başlatır. stopListening() çağrılınca onFinal(son metin) çalışır. */
           export async function startListening(onPartial: (t: string) => void, onFinal: (t: string) => void) {
             if (!wc) throw new Error('STT yüklenmedi');
-            let last = '';
-            const { stop, subscribe } = await wc.transcribeRealtime({
-              language: 'tr',
-              realtimeAudioSec: 20,
-              realtimeAudioSliceSec: 20,
-            });
-            stopFn = stop;
-            subscribe((evt: any) => {
-              const txt = evt?.data?.result?.trim();
-              if (txt) { last = txt; onPartial(txt); }
-              if (!evt.isCapturing) { stopFn = null; onFinal(last); }
-            });
+            last = ''; lastEventAt = 0; finalCb = onFinal;
+            const audioStream = new AudioPcmStreamAdapter();
+            tr = new RealtimeTranscriber(
+              { whisperContext: wc, audioStream },
+              { audioSliceSec: 25, audioMinSec: 0.5, maxSlicesInMemory: 2, promptPreviousSlices: false, transcribeOptions: { language: 'tr' } },
+              {
+                onTranscribe: (ev: any) => {
+                  lastEventAt = Date.now();
+                  const t = ev?.data?.result?.trim();
+                  if (t) { last = t; onPartial(t); }
+                },
+                onError: (e: any) => console.warn('STT hata:', e),
+              },
+            );
+            await tr.start();
           }
 
-          export function stopListening() { stopFn?.(); }
+          export async function stopListening() {
+            const t = tr;
+            if (!t) return;
+            tr = null;
+            const t0 = Date.now();
+            try { await t.stop(); } catch {}
+            // Son dilimin çevrilmesini bekle (en fazla 6 sn)
+            while (Date.now() - t0 < 6000 && !(lastEventAt >= t0 && Date.now() - t0 > 800)) {
+              await new Promise(r => setTimeout(r, 200));
+            }
+            try { await t.release(); } catch {}
+            const cb = finalCb; finalCb = null;
+            cb?.(last);
+          }
           JARVIS_EOF
           mkdir -p "$(dirname 'src/ai/tts.ts')"
           cat > 'src/ai/tts.ts' <<'JARVIS_EOF'
@@ -228,7 +249,7 @@ jobs:
           };
           export const SYSTEM_PROMPT =
             'Sen JARVIS adında, kullanıcının telefonunda çalışan kişisel bir yapay zekâ asistansın. ' +
-            'Her zaman Türkçe, kısa (en fazla 3 cümle), samimi ve net yanıt ver. Bilmediğin şeyi uydurma.';
+            'Her zaman yalnızca Türkçe yaz; Çince, İngilizce veya başka bir dilde karakter kullanma. Yanıtların kısa (en fazla 3 cümle), samimi ve net olsun. Bilmediğin şeyi uydurma.';
           JARVIS_EOF
           mkdir -p "$(dirname 'src/memory/db.ts')"
           cat > 'src/memory/db.ts' <<'JARVIS_EOF'
@@ -266,6 +287,11 @@ jobs:
             return rowsOf(await db.execute('SELECT text FROM summaries ORDER BY id ASC')).map(r => r.text as string);
           }
 
+          export async function clearHistory() {
+            await db.execute('DELETE FROM messages');
+            await db.execute('DELETE FROM summaries');
+          }
+
           export const addNote = (text: string) => db.execute('INSERT INTO notes(text,ts) VALUES(?,?)', [text, Date.now()]);
           export async function listNotes(limit = 10) {
             return rowsOf(await db.execute('SELECT text FROM notes ORDER BY id DESC LIMIT ?', [limit])).map(r => r.text as string);
@@ -276,7 +302,9 @@ jobs:
           import { Linking } from 'react-native';
           import notifee, { TriggerType, TimestampTrigger, AuthorizationStatus } from '@notifee/react-native';
           import { parseIntent } from './intent';
-          import { addNote, listNotes } from '../memory/db';
+          import { addNote, listNotes, clearHistory } from '../memory/db';
+
+          export const events: { onClear: null | (() => void) } = { onClear: null };
 
           const fmt = (d: Date) => d.toLocaleString('tr-TR', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: 'long' });
 
@@ -311,6 +339,10 @@ jobs:
                 const n = await listNotes();
                 return n.length ? 'Son notların: ' + n.map((x, i) => `${i + 1}) ${x}`).join(' ') : 'Henüz notun yok.';
               }
+              case 'clearHistory':
+                await clearHistory();
+                events.onClear?.();
+                return 'Konuşma geçmişi silindi.';
               case 'openApp':
                 try { await Linking.openURL(it.url); return `${it.app} açılıyor.`; }
                 catch { return `${it.app} uygulamasını açamadım.`; }
@@ -324,6 +356,7 @@ jobs:
             | { type: 'alarm'; when: Date; label: string }
             | { type: 'reminder'; when: Date; text: string }
             | { type: 'note'; text: string }
+            | { type: 'clearHistory' }
             | { type: 'listNotes' }
             | { type: 'openApp'; app: string; url: string }
             | null;
@@ -359,6 +392,8 @@ jobs:
           export function parseIntent(raw: string): Intent {
             const t = lower(raw);
 
+            if (/(geçmiş|sohbet|konuşma).*(sil|temizle)|(sil|temizle).*(geçmiş|sohbet|konuşma)/.test(t)) return { type: 'clearHistory' };
+
             if (/notlar(ım|ımı)?\s*(neler|göster|oku|listele)|notlarımı/.test(t)) return { type: 'listNotes' };
 
             const note = t.match(/(?:not\s*(?:al|et|yaz)|not defterine yaz)[:,]?\s*(.*)/) || t.match(/(.*)\s+diye\s+not\s*(?:al|et|yaz)/);
@@ -390,7 +425,7 @@ jobs:
           mkdir -p "$(dirname 'src/ui/MainScreen.tsx')"
           cat > 'src/ui/MainScreen.tsx' <<'JARVIS_EOF'
           import React, { useCallback, useEffect, useRef, useState } from 'react';
-          import { FlatList, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, StyleSheet, Text, TextInput, View } from 'react-native';
+          import { Alert, FlatList, KeyboardAvoidingView, Platform, Pressable, SafeAreaView, StyleSheet, Text, TextInput, View } from 'react-native';
           import Orb, { OrbState } from './Orb';
           import { selectModels } from '../ai/modelSelector';
           import { ensureModel } from '../ai/download';
@@ -398,7 +433,8 @@ jobs:
           import { loadSTT, startListening, stopListening } from '../ai/stt';
           import { speak, stopSpeaking } from '../ai/tts';
           import { respond } from '../ai/agent';
-          import { initDb, recentMessages } from '../memory/db';
+          import { events } from '../tools';
+          import { initDb, recentMessages, clearHistory } from '../memory/db';
 
           type Row = { id: string; role: 'user' | 'assistant'; text: string };
           let uid = 0;
@@ -430,6 +466,8 @@ jobs:
               })();
             }, []);
 
+            useEffect(() => { events.onClear = () => setRows([]); return () => { events.onClear = null; }; }, []);
+
             const send = useCallback(async (text: string) => {
               const t = text.trim();
               if (!t) return;
@@ -441,15 +479,29 @@ jobs:
               setState('thinking'); setStatus('Düşünüyorum…');
               try {
                 const reply = await respond(t, tok => setRows(r => r.map(x => (x.id === aId ? { ...x, text: x.text + tok } : x))));
-                setRows(r => r.map(x => (x.id === aId ? { ...x, text: reply } : x)));
+                setRows(r => (r.some(x => x.id === aId) ? r.map(x => (x.id === aId ? { ...x, text: reply } : x)) : [...r, { id: aId, role: 'assistant', text: reply }]));
                 setState('speaking'); setStatus('Konuşuyorum…');
                 try { await speak(reply, () => { setState('idle'); setStatus('Hazır.'); }); }
                 catch (e: any) { setState('idle'); setStatus('Ses hatası: ' + (e?.message ?? e)); }
               } catch (e: any) { setState('idle'); setStatus('Hata: ' + (e?.message ?? e)); }
             }, [ready]);
 
+            const clearChat = () => {
+              Alert.alert('Sohbeti sil', 'Tüm konuşma geçmişi ve özetler silinsin mi? (Notların kalır)', [
+                { text: 'Vazgeç', style: 'cancel' },
+                {
+                  text: 'Sil', style: 'destructive',
+                  onPress: async () => {
+                    stopSpeaking();
+                    try { await clearHistory(); setRows([]); setState('idle'); setStatus('Geçmiş silindi.'); }
+                    catch (e: any) { setStatus('Silme hatası: ' + (e?.message ?? e)); }
+                  },
+                },
+              ]);
+            };
+
             const toggleMic = useCallback(async () => {
-              if (state === 'listening') { stopListening(); return; }
+              if (state === 'listening') { setState('thinking'); setStatus('Çevriliyor…'); stopListening(); return; }
               if (!ready) return;
               stopSpeaking();
               setState('listening'); setStatus('Dinliyorum… (bitirmek için tekrar dokun)');
@@ -461,7 +513,7 @@ jobs:
             return (
               <SafeAreaView style={s.root}>
                 <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-                  <Text style={s.title}>J.A.R.V.I.S</Text>
+                  <View style={s.header}><Text style={s.title}>J.A.R.V.I.S</Text><Pressable style={s.trash} onPress={clearChat}><Text style={{ fontSize: 18 }}>🗑</Text></Pressable></View>
                   <Orb state={state} />
                   <Text style={s.status}>{status}</Text>
                   <FlatList
@@ -499,6 +551,8 @@ jobs:
             input: { flex: 1, backgroundColor: '#0d1424', color: '#e6f7ff', borderRadius: 22, paddingHorizontal: 16, height: 44, borderWidth: 1, borderColor: '#1c2b4a' },
             mic: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#0d1424', borderWidth: 1, borderColor: '#00e5ff', alignItems: 'center', justifyContent: 'center' },
             micOn: { backgroundColor: '#00ff9d' },
+            header: { alignItems: 'center', justifyContent: 'center' },
+            trash: { position: 'absolute', right: 16, top: 6, width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', backgroundColor: '#0d1424', borderWidth: 1, borderColor: '#1c2b4a' },
             send: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#0d1424', borderWidth: 1, borderColor: '#1c2b4a', alignItems: 'center', justifyContent: 'center' },
           });
           JARVIS_EOF
