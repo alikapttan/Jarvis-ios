@@ -737,7 +737,17 @@ jobs:
 
       - name: Pod install
         working-directory: Jarvis/ios
-        run: pod install
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ok=0
+          for i in 1 2 3; do
+            if pod install; then ok=1; break; fi
+            echo "pod install basarisiz, tekrar deneniyor ($i/3)"
+            sleep 45
+          done
+          test "$ok" = 1
 
       - name: Build (unsigned)
         working-directory: Jarvis/ios
