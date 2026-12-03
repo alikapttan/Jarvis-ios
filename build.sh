@@ -19,5 +19,48 @@ fs.appendFileSync('web/src/mark2/mark2.css',"\n@media (max-width:600px), (max-wi
 console.log('Responsive phone portrait and landscape patch applied');
 
 JARVIS_MOBILE_FIX
+node --input-type=module <<'JARVIS_MODEL_FIX'
+import fs from 'node:fs';
+const p='server/src/routellm.ts';
+let s=fs.readFileSync(p,'utf8');
+function replace(a,b){if(!s.includes(a))throw new Error('Expected model request source missing');s=s.replace(a,b);}
+replace('export async function routellm<T',"\n// Fail over only before any response bytes/scenes are consumed. Never replay tool calls.\nconst geminiCooldown = new Map<string, number>();\nconst retryableStatus = (status: number) => [404, 408, 429, 500, 502, 503, 504].includes(status);\nasync function modelFetch(path: string, body: unknown, method: string, signal?: AbortSignal): Promise<Response> {\n  const payload = body && typeof body === 'object' ? body as Record<string, unknown> : null;\n  const requested = typeof payload?.model === 'string' ? payload.model : '';\n  const eligible = PROVIDER.id === 'gemini' && path === '/chat/completions' && /^gemini-/.test(requested)\n    && !/(tts|live|embedding|image-generation|robotics|audio-preview)/i.test(requested)\n    && !Array.isArray(payload?.modalities);\n  const call = (value: unknown, s?: AbortSignal) => fetch(BASE_URL + path, {\n    method, headers: { ...yetki(), 'Content-Type': 'application/json' },\n    body: value ? JSON.stringify(value) : undefined, signal: s,\n  });\n  if (!eligible) return call(body, signal);\n  const models = [...new Set([requested, 'gemini-3.1-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'])];\n  const now = Date.now();\n  const ready = models.filter(m => (geminiCooldown.get(m) ?? 0) <= now);\n  const candidates = ready.length ? ready : models;\n  let last: unknown;\n  for (const model of candidates) {\n    if (signal?.aborted) throw signal.reason;\n    const ctrl = new AbortController();\n    const timer = setTimeout(() => ctrl.abort(new Error('Model connection timed out')), 15000);\n    const combined = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal;\n    let res: Response;\n    try {\n      res = await call({...payload, model}, combined);\n    } catch (e) {\n      if (signal?.aborted) throw signal.reason;\n      last = e;\n      geminiCooldown.set(model, Date.now()+30000);\n      console.warn('[beyin] '+model+' bağlantı hatası; yedek model deneniyor');\n      continue;\n    } finally { clearTimeout(timer); }\n    if (res.ok || !retryableStatus(res.status)) {\n      if (model !== requested && res.ok) console.info('[beyin] yedek model aktif: '+model);\n      return res;\n    }\n    const detail = await res.text().catch(()=>'');\n    last = new RouteLLMError(res.status,detail);\n    geminiCooldown.set(model, Date.now()+(res.status===404?600000:res.status===429?90000:45000));\n    console.warn('[beyin] '+model+' HTTP '+res.status+'; yedek model deneniyor');\n  }\n  if (last instanceof RouteLLMError) throw last;\n  throw new RouteLLMError(503,'Gemini modellerine şu anda ulaşılamıyor.');\n}\n"+'\nexport async function routellm<T');
+replace("  const res = await fetch(BASE_URL + path, {\n    method,\n    headers: { ...yetki(), 'Content-Type': 'application/json' },\n    body: body ? JSON.stringify(body) : undefined,\n  });",'  const res = await modelFetch(path, body, method);');
+replace("  const res = await fetch(BASE_URL + '/chat/completions', {\n    method: 'POST',\n    headers: { ...yetki(), 'Content-Type': 'application/json' },\n    body: JSON.stringify({ ...body, stream: true }),\n    signal, // Toplantı Odası: kullanıcı araya girince üretim iptal edilir\n  });", "  const res = await modelFetch('/chat/completions', { ...body, stream: true }, 'POST', signal);");
+fs.writeFileSync(p,s);
+const index='server/src/index.ts';let i=fs.readFileSync(index,'utf8');
+const before="    broadcast({ type: 'error', error: String(e?.message || e), origin: client });\n    res.status(500).json({ error: String(e?.message || e) });";
+if(!i.includes(before))throw Error('Error handler anchor missing');
+i=i.replace(before,"    const temporary = [408,429,500,502,503,504].includes(e?.status);\n    const message = temporary ? 'Yapay zekâ servisi geçici olarak yoğun. Yedek modeller de yanıt vermedi. Lütfen tekrar deneyin.' : String(e?.message || e);\n    broadcast({ type: 'error', error: message, origin: client });\n    res.status(temporary ? 503 : 500).json({ error: message });");
+fs.writeFileSync(index,i);
+console.log('Gemini automatic model failover applied');
+
+JARVIS_MODEL_FIX
 npm run setup
+cat > server/src/failover-test.ts <<'JARVIS_TEST'
+import assert from 'node:assert/strict';
+import { beyinUygula, routellm, routellmStream } from './routellm.js';
+async function main(){
+beyinUygula({saglayici:'gemini',anahtar:'test-only',modeller:{chat:'gemini-test-primary'}},'env');
+const original=globalThis.fetch;
+const used:string[]=[];
+try{
+globalThis.fetch=async (_url,init)=>{
+const body=JSON.parse(String(init?.body)); used.push(body.model);
+if(body.model==='gemini-test-primary') return new Response('overloaded',{status:503});
+return new Response(body.stream?'data: {"model":"gemini-3.1-flash-lite","choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n':JSON.stringify({ok:true}),{status:200});
+};
+const result=await routellmStream({model:'gemini-test-primary',messages:[]});
+assert.equal(result.content,'OK'); assert.deepEqual(used,['gemini-test-primary','gemini-3.1-flash-lite']);
+used.length=0;
+assert.deepEqual(await routellm('/chat/completions',{model:'gemini-test-primary',messages:[]}),{ok:true});
+assert.deepEqual(used,['gemini-3.1-flash-lite']);
+console.log('PASS: HTTP 503 fallback, streamed reply, and cooldown');
+}finally{globalThis.fetch=original;}
+}
+main().catch(e=>{console.error(e);process.exitCode=1});
+
+JARVIS_TEST
+(cd server && ./node_modules/.bin/tsx src/failover-test.ts)
+rm server/src/failover-test.ts
 npm run build
