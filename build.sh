@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+rm -rf upstream
 git clone https://github.com/halilozat/jarvis.git upstream
 cd upstream
 git checkout 657b10a139cdb51dbeed7c13e5ba2a3a3ed73eb4
